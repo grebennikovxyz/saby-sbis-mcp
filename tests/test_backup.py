@@ -141,6 +141,33 @@ class BackupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await job)["status"], "cancelled")
         self.assertFalse(list(self.root.rglob("*.zip")))
 
+    async def test_recovery_rejects_missing_or_inconsistent_manifest_and_keeps_zip(self):
+        backup.confirm(self.offer()["confirmation_id"])
+        with backup.state() as db:
+            cfg = backup.load(db, "active")
+        path = Path(cfg["plan"]["folder"]) / f"saby-2027-12-{cfg['generation']}-complete.zip"
+        manifest = {"generation": cfg["generation"], "period_start": "2027-12-01", "period_end": "2027-12-31",
+                    "format": 1, "status": "complete"}
+        self.clock.return_value = datetime(2028, 1, 3, tzinfo=backup.MOSCOW)
+        for invalid in (None, [], manifest, {**manifest, "sections": {}},
+                        {**manifest, "sections": {"hr": {"status": "ok", "files": 1, "bytes": 5}}}):
+            with self.subTest(invalid=invalid):
+                with ZipFile(path, "w") as z:
+                    z.writestr("hr/data.json", b"{}")
+                    if invalid is not None:
+                        z.writestr("manifest.json", json.dumps(invalid))
+                before = path.read_bytes()
+                self.assertEqual((await backup.run_due())["status"], "failed")
+                self.assertEqual(backup.status()["last"]["status"], "failed")
+                self.assertEqual(path.read_bytes(), before)
+                self.clock.return_value += timedelta(days=2)
+        with ZipFile(path, "w") as z:
+            z.writestr("hr/data.json", b"{}")
+            manifest["sections"] = {"hr": {"status": "ok", "files": 1, "bytes": 2}}
+            z.writestr("manifest.json", json.dumps(manifest))
+        self.assertEqual((await backup.run_due())["status"], "complete")
+        self.collect.assert_not_called()
+
     async def test_actual_copy_of_monthly_export(self):
         folder = self.tmp / "exports"
         month = folder / "2027-12" / "Space"

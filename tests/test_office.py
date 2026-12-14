@@ -131,6 +131,35 @@ class OfficeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(views.standard_opening("НД по НДС за IV кв'26"), date(2027,1,1))
         self.assertIsNone(views.standard_opening("Уведомление ЕНП за ноя'26"))
 
+    async def test_overdue_report_has_new_cursor_and_telegram_delivery(self):
+        row = {"organization": self.org, "title": "Персонифицированные сведения за ноя'26",
+               "due": "25.12.26", "status": "Не создано", "has_event": True}
+        with patch.object(views, "snapshot", AsyncMock(return_value=[row])):
+            await monitor.collect_reports(self.db, self.org, self.now)
+            first = monitor.notification_feed()["next_cursor"]
+            with self.db:
+                self.db.execute("UPDATE feed SET sent=1 WHERE id=?", (first,))
+            for _ in range(2):
+                await monitor.collect_reports(self.db, self.org, self.now.replace(day=26))
+        overdue = monitor.notification_feed(after=first)["items"]
+        self.assertEqual(len(overdue), 1)
+        self.assertIn("Срок прошел", overdue[0]["text"])
+        self.assertEqual(self.db.execute("SELECT id FROM feed WHERE active=1 AND sent=0").fetchall(),
+                         [(overdue[0]["id"],)])
+
+    def test_latest_active_notifications_include_newest_and_keep_cursor_order(self):
+        with self.db:
+            for i in range(1, 53):
+                monitor.add_event(self.db, str(i), "incoming", str(i), self.now)
+            self.db.execute("UPDATE feed SET active=0 WHERE id=51")
+        snapshot = monitor.notification_feed(after=None)
+        self.assertEqual([i["id"] for i in snapshot["items"]], [*range(2, 51), 52])
+        self.assertEqual(snapshot["next_cursor"], 52)
+        self.assertTrue(snapshot["has_earlier"])
+        self.assertFalse(snapshot["has_more"])
+        self.assertEqual(monitor.notification_feed()["next_cursor"], 50)
+        self.assertEqual(monitor.notification_feed(after=50)["items"], snapshot["items"][-1:])
+
     async def test_balance_sign_zero_and_missing(self):
         rows = [{"account":"…0001", "balance":"−1 200 .07", "exchange":"Подключить"},
                 {"account":"…0002", "balance":"0.00", "exchange":None},

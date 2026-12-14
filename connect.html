@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Подключение Saby MCP</title>
+  <link rel="stylesheet" href="connect.css">
+</head>
+<body>
+  <main data-repo="saby-sbis-mcp">
+    <header>Saby MCP</header>
+    <h1>Подключение к Saby</h1>
+    <p id="status" role="status">Откройте персональную ссылку из своей установки Saby MCP.</p>
+    <form id="fields" hidden autocomplete="off">
+      <label>Идентификатор приложения
+        <input name="app_client_id" required maxlength="4096" autocomplete="off" spellcheck="false">
+      </label>
+      <label>Секрет приложения
+        <input name="app_secret" type="password" required maxlength="4096" autocomplete="off">
+      </label>
+      <label>Секретный ключ сервисной авторизации
+        <input name="secret_key" type="password" required maxlength="4096" autocomplete="off">
+      </label>
+      <label class="consent"><input type="checkbox" required> Сохранить доступ в моём профиле MCP</label>
+      <button>Зашифровать для моей установки</button>
+    </form>
+    <section id="result" hidden>
+      <label>Одноразовый код GP1<textarea id="code" readonly rows="5"></textarea></label>
+      <button id="copy">Скопировать код</button>
+      <a id="download" download="connection-code.txt">Сохранить в файл</a>
+    </section>
+    <footer>Форма работает локально. Никому не пересылайте ключи или персональную ссылку.</footer>
+  </main>
+  <script src="connect.js"></script>
+</body>
+</html>

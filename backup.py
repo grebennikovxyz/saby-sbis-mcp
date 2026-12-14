@@ -312,6 +312,37 @@ def record(db, cfg, due, instant, outcome, path, detail):
         save(db, "active", cfg)
 
 
+def recovered_sections(archive, cfg, start, end):
+    """Only accept the completed ZIP for this plan and period after a journal interruption."""
+    try:
+        manifest = json.loads(archive.read("manifest.json"))
+        expected = {
+            "format": 1, "generation": cfg["generation"], "period_start": start.isoformat(),
+            "period_end": end.isoformat(), "status": "complete",
+        }
+        if not isinstance(manifest, dict) or any(manifest.get(k) != v for k, v in expected.items()):
+            raise ValueError
+        sections = manifest.get("sections")
+        if not isinstance(sections, dict) or set(sections) != set(cfg["plan"]["services"]):
+            raise ValueError
+        counts = {name: {"files": 0, "bytes": 0, "status": "ok"} for name in sections}
+        seen = set()
+        for item in archive.infolist():
+            if item.filename in seen:
+                raise ValueError
+            seen.add(item.filename)
+            if item.filename == "manifest.json":
+                continue
+            section = item.filename.partition("/")[0]
+            counts[section]["files"] += 1
+            counts[section]["bytes"] += item.file_size
+        if counts != sections or archive.testzip() is not None:
+            raise ValueError
+        return sections
+    except (KeyError, ValueError, RuntimeError, BadZipFile):
+        raise SabyError("Существующий архив не прошёл проверку. Он сохранён для разбора.") from None
+
+
 async def execute(cfg, due, instant):
     folder = Path(cfg["plan"]["folder"])
     end = due - timedelta(days=1)
@@ -327,16 +358,7 @@ async def execute(cfg, due, instant):
         # Recover a completed publication if the process stopped before the local journal committed.
         if completed.is_file():
             with ZipFile(completed) as previous:
-                manifest = json.loads(previous.read("manifest.json"))
-                if (
-                    manifest.get("generation") != cfg["generation"]
-                    or manifest.get("period_end") != end.isoformat()
-                    or manifest.get("status") != "complete"
-                    or previous.testzip() is not None
-                ):
-                    raise SabyError(
-                        "Существующий архив не прошёл проверку. Он сохранён для разбора."
-                    )
+                sections = recovered_sections(previous, cfg, start, end)
             with state() as db, db:
                 db.execute("BEGIN IMMEDIATE")
                 current = load(db, "active")
@@ -349,7 +371,7 @@ async def execute(cfg, due, instant):
                     instant,
                     "complete",
                     completed,
-                    manifest["sections"],
+                    sections,
                 )
             return {"status": "complete", "path": str(completed)}
         with NamedTemporaryFile(

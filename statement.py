@@ -196,11 +196,22 @@ def statement(account, as_of):
 # In free text a number counts only after a bill reference or in its continued list.
 BILL_LABEL = re.compile(r"\bсч[её]т(?:ам|ов|у|а|ы)?\b(?!-)\s*(?:на\s+оплату\s*)?", re.I)
 BILL_NUMBER = re.compile(r"(?:№\s*|N(?:o\.?)?\s*(?=\d))?([\w]+(?:[./-][\w]+)*)(?![\w/-])", re.I)
-BILL_NEXT = re.compile(r"\s*(?:от\s+\d{1,2}\.\d{1,2}\.\d{2,4}\b\s*)?(?:,\s*|;\s*|\s*\bи\b\s*)", re.I)
+BILL_DATE = re.compile(r"\s*от\s+(\d{1,2}\.\d{1,2}\.(?:\d{4}|\d{2})|\d{4}-\d{2}-\d{2})\b", re.I)
+BILL_NEXT = re.compile(r"\s*(?:,\s*|;\s*|\bи\b\s*)", re.I)
+
+
+def bill_date(value):
+    if isinstance(value, str):
+        for pattern in ("%d.%m.%Y", "%d.%m.%y", "%Y-%m-%d"):
+            try:
+                return datetime.strptime(value, pattern).date()
+            except ValueError:
+                pass
+    return None
 
 
 def bill_references(purpose, known_numbers):
-    numbers = []
+    references = []
     for label in BILL_LABEL.finditer(purpose):
         pos = label.end()
         while match := BILL_NUMBER.match(purpose, pos):
@@ -212,13 +223,15 @@ def bill_references(purpose, known_numbers):
             # A list separator followed by a monetary amount is not another invoice number.
             if pos != label.end() and re.match(r"\s*(?:руб\b|рубл|₽|%)", tail, re.I):
                 break
-            if number not in numbers:
-                numbers.append(number)
-            sep = BILL_NEXT.match(purpose, match.end())
+            dated = BILL_DATE.match(purpose, match.end())
+            reference = (number, dated[1] if dated else None)
+            if reference not in references:
+                references.append(reference)
+            sep = BILL_NEXT.match(purpose, dated.end() if dated else match.end())
             if not sep:
                 break
             pos = sep.end()
-    return numbers
+    return references
 
 
 def match_bills(payment, bills):
@@ -229,8 +242,11 @@ def match_bills(payment, bills):
     refs = bill_references(payment["purpose"], by_number)
     candidates = []
     unresolved = []
-    for ref in refs:
+    for ref, raw_date in refs:
         hits = by_number.get(ref, [])
+        if raw_date is not None:
+            expected = bill_date(raw_date)
+            hits = [b for b in hits if expected and bill_date(b.get("date")) == expected]
         if len(hits) != 1:
             unresolved.append(ref)
         candidates.extend(hits)
@@ -255,7 +271,7 @@ def match_bills(payment, bills):
 
 async def reconcile(client, args):
     bank = statement(args["account"], args["as_of"])
-    if bank["payments"] and bank["account_owner_inns"] != [args["inn"]]:
+    if bank["account_owner_inns"] != [args["inn"]]:
         raise SabyError(
             "В выписке не подтверждены реквизиты владельца счёта для этой организации."
         )
@@ -286,35 +302,31 @@ async def reconcile(client, args):
                 except (ValueError, InvalidOperation):
                     continue
                 if row.get("Номер"):
-                    docs[direction].append({"party_inn": party.get("ИНН"), "amount": amount,
+                    docs[direction].append({"party_inn": party.get("ИНН"), "amount": amount, "date": row.get("Дата"),
                                             "number": str(row["Номер"]), "document_id": uid})
             if not more:
                 break
             page += 1
+    uses = {}
     for row in bank["payments"]:
-        candidates = []
-        bills = docs[row["direction"]]
-        for bill in bills:
-            inn, amount, num, uid = bill["party_inn"], bill["amount"], bill["number"], bill["document_id"]
-            if (
-                not num
-                or not inn
-                or inn != row["party_inn"]
-                or amount != money(row["amount"])
-            ):
-                continue
-            # An invoice number must actually occur as a reference to a bill in the purpose.
-            if re.search(
-                r"\bсч[её]т(?:у|а)?\s*(?:на\s+оплату\s*)?(?:№|N)?\s*"
-                + re.escape(str(num))
-                + r"(?![\w/-])",
-                row["purpose"],
-                re.IGNORECASE,
-            ):
-                candidates.append({"document_id": uid, "number": num})
-        row["invoice_candidates"] = candidates
-        row["invoice_match"] = match_bills(row, bills)
+        match = row["invoice_match"] = match_bills(row, docs[row["direction"]])
+        for invoice in match["invoices"]:
+            uid = invoice["document_id"]
+            uses[uid] = uses.get(uid, 0) + 1
+    for row in bank["payments"]:
+        match = row["invoice_match"]
+        repeated = {item["document_id"] for item in match["invoices"] if uses[item["document_id"]] > 1}
+        if repeated:
+            match["status"] = "review"
+            match["repeated_invoice_ids"] = sorted(repeated)
+        # Keep the legacy exact-match field consistent with date and duplicate checks.
+        row["invoice_candidates"] = [
+            {"document_id": item["document_id"], "number": item["number"]}
+            for item in match["invoices"] if match["status"] == "full"
+        ]
     bank["matching_basis"] = (
-        "Номера счетов в назначении, направление, ИНН контрагента и сумма. Разница рассчитана от номинала счетов. Более ранние оплаты и остаток долга не учтены."
+        "Номера и указанные даты счетов в назначении, направление, ИНН контрагента и сумма. "
+        "Повторные ссылки на один счёт за день требуют проверки. Разница рассчитана от номинала счетов. "
+        "Более ранние оплаты и остаток долга не учтены."
     )
     return bank

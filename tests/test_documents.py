@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -16,7 +17,8 @@ from client import SabyClient, SabyError
 
 class DocumentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.env = patch.dict(os.environ, {"SABY_APP_CLIENT_ID": "demo", "SABY_APP_SECRET": "demo-secret", "SABY_SECRET_KEY": "demo-key"})
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        self.env = patch.dict(os.environ, {"SABY_STATE_DIR": root, "SABY_APP_CLIENT_ID": "demo", "SABY_APP_SECRET": "demo-secret", "SABY_SECRET_KEY": "demo-key"})
         self.env.start()
         self.calls = []
         self.fail_rpc = False
@@ -30,7 +32,9 @@ class DocumentTests(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(500, json={"error": {"code": -32000, "message": "sensitive internal detail"}})
             body = json.loads(request.content)
             if body["method"] == "СБИС.СписокДокументов":
-                return httpx.Response(200, json={"result": {"Документ": [{"Идентификатор": self.doc_id, "Тип": "СменаККМ", "СсылкаНаPDF": "https://private.invalid"}], "Навигация": {"ЕстьЕще": "Нет"}}, "id": 1})
+                return httpx.Response(200, json={"result": {"Документ": [{"Идентификатор": self.doc_id, "Тип": "СменаККМ",
+                    "НашаОрганизация": {"СвЮЛ": {"ИНН": "1234567890", "КПП": "123456789"}},
+                    "СсылкаНаPDF": "https://private.invalid"}], "Навигация": {"ЕстьЕще": "Нет"}}, "id": 1})
             return httpx.Response(200, json={"result": {"Документ": {"Идентификатор": self.doc_id, "ИдентификаторСеанса": "secret", "Файл": {"Имя": "example", "Ссылка": "https://private.invalid"}, "Тип": "СменаККМ"}}, "id": 1})
 
         self.http = httpx.AsyncClient(transport=httpx.MockTransport(handler))

@@ -85,6 +85,7 @@ class ExtensionTests(unittest.IsolatedAsyncioTestCase):
             bills = [
                 {
                     "Идентификатор": DOC,
+                    "Дата": "01.12.2026",
                     "Номер": "42",
                     "Сумма": "50",
                     "НашаОрганизация": {"СвЮЛ": {"ИНН": INN}},
@@ -107,13 +108,17 @@ class ExtensionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(report["payments"][0]["invoice_match"]["status"], "full")
             with self.assertRaises(SabyError):
                 await statement.reconcile(None, {**args, "inn": PARTY})
+        with patch("documents.list_documents", new_callable=AsyncMock) as listing:
+            with self.assertRaises(SabyError):
+                await statement.reconcile(None, {**args, "inn": PARTY, "as_of": "2026-12-04"})
+            listing.assert_not_awaited()
         (self.folder / "2.txt").write_bytes(body.replace(b"140.00", b"145.00"))
         with self.assertRaises(SabyError):
             statement.statement(ACCOUNT, "2026-12-02")
 
     def test_partial_and_grouped_invoice_suggestions(self):
         from decimal import Decimal
-        bills = [{"document_id": DOC, "party_inn": PARTY, "number": "42", "amount": Decimal("70")},
+        bills = [{"document_id": DOC, "party_inn": PARTY, "number": "42", "amount": Decimal("70"), "date": "01.12.2026"},
                  {"document_id": EVENT, "party_inn": PARTY, "number": "AB-5", "amount": Decimal("30")}]
         def match(purpose, amount, registry=bills):
             return statement.match_bills({"purpose": purpose, "amount": amount, "party_inn": PARTY}, registry)
@@ -127,6 +132,28 @@ class ExtensionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(match("По счету №42", "70", bills + [dict(bills[0], document_id=EVENT)])["status"], "review")
         self.assertEqual(match("Оплата по договору №42", "70")["status"], "unmatched")
         self.assertEqual(match("По счету №42", "70", [dict(bills[0], party_inn=INN)])["invoices"], [])
+        wrong = match("По счету №42 от 01.12.2025", "70")
+        self.assertEqual((wrong["status"], wrong["invoices"]), ("review", []))
+        other = dict(bills[0], document_id=EVENT, date="01.12.2025")
+        dated = match("По счету №42 от 01.12.25", "70", bills + [other])
+        self.assertEqual((dated["status"], dated["invoices"][0]["document_id"]), ("full", EVENT))
+        for value in ("31.02.2026", "01.12.2025"):
+            self.assertEqual(match(f"По счету №42 от {value}", "70", [dict(bills[0], date=None)])["status"], "review")
+
+    async def test_same_invoice_in_multiple_payments_needs_review(self):
+        row = {"party_inn": PARTY, "direction": "in", "purpose": "По счёту №42 от 01.12.2026", "amount": "50.00"}
+        bank = {"payments": [dict(row, number="1"), dict(row, number="2")], "account_owner_inns": [INN]}
+        bill = {"Идентификатор": DOC, "Номер": "42", "Дата": "01.12.2026", "Сумма": "50",
+                "НашаОрганизация": {"СвЮЛ": {"ИНН": INN}}, "Контрагент": {"СвЮЛ": {"ИНН": PARTY}}}
+        async def docs(client, args):
+            rows = [bill] if args["document_type"] == "СчетИсх" else []
+            return {"result": {"Документ": rows, "Навигация": {"ЕстьЕще": "Нет"}}}
+        with patch("statement.statement", return_value=bank), patch("documents.list_documents", side_effect=docs):
+            report = await statement.reconcile(None, {**PERIOD, "account": ACCOUNT, "as_of": "2026-12-02"})
+            for payment in report["payments"]:
+                self.assertEqual(payment["invoice_match"]["status"], "review")
+                self.assertEqual(payment["invoice_match"]["repeated_invoice_ids"], [DOC])
+                self.assertEqual(payment["invoice_candidates"], [])
 
     async def test_xlsx_stock_and_csv_hr_crm(self):
         stock = self.folder / "stock.xlsx"

@@ -51,9 +51,9 @@ async def download(client, url, *, require_zip=True):
         yield f
 
 
-def file_result(uri, name, mime, data):
+def file_result(uri, name, mime, data, *, description=None):
     return types.CallToolResult(content=[
-        types.TextContent(type="text", text=f"Файл {name} из Saby."),
+        types.TextContent(type="text", text=description or f"Файл {name} из Saby."),
         types.EmbeddedResource(type="resource", resource=types.BlobResourceContents(
             uri=uri, mime_type=mime, blob=base64.b64encode(data).decode("ascii")
         )),
