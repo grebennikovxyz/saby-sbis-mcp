@@ -28,6 +28,11 @@ import regulator
 import backup
 import account_views
 import monitor
+import attachment_import
+import document_index
+import parties
+import print_forms
+import shift_view
 
 S = {"type": "string", "minLength": 1, "maxLength": 500}
 ID = {"type": "integer", "minimum": 1}
@@ -111,6 +116,10 @@ REPORT_SCHEMA = schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_
 EXPORT_PAGE = {"offset":PAGE, "limit":{"type":"integer","minimum":1,"maximum":500}}
 NOTICE_ID = {"inn": INN, "kpp": ORG_FILTER["kpp"], "document_id": UUID_S}
 OFFICE_TOOLS = {
+    "search_counterparty": ("Поиск в Эльбе, затем при пустом результате в DaData. Только название или ИНН и КПП.",
+                            parties.LOOKUP_SCHEMA),
+    "get_accounting_shift_payments": ("Разбивка оплат смены по карточке Бухгалтерии через Playwright. Только чтение.",
+                                      shift_view.SHIFT_SCHEMA),
     "get_regulator_notice": ("Карточка входящего требования или письма по ИНН и UUID. Состояние, срок ответа, события и список вложений.",
                              schema(NOTICE_ID, ["inn", "document_id"])),
     "get_regulator_file": ("Получить выбранное вложение карточки госоргана в текущем чате. Для локальной расшифровки требуется явный запрос и настроенный сертификат.",
@@ -164,7 +173,18 @@ BACKUP_TOOLS = {
     "disable_monthly_backup": ("Выключить будущие копии по просьбе пользователя с сохранением архивов.", schema({})),
 }
 
+LOCAL_TOOLS = {
+    **print_forms.FORMS,
+    "setup_counterparty_lookup": ("Проверить наличие ключей Эльбы и DaData и показать ссылки регистрации.", schema({})),
+    "search_local_documents": ("Поиск по ранее полученным документам своей организации без обращения к Saby.",
+                               document_index.SEARCH_SCHEMA),
+    "read_trade_attachment": ("Локально извлечь из вложения стороны, основание и позиции для сверки перед печатью М-2.",
+                              attachment_import.SCHEMA),
+}
 TOOLS = [Tool(name="setup_saby", description="Проверить настройку сервисной авторизации и вывести шаги подключения; не показывает секреты.", input_schema=SETUP_SCHEMA, annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))]
+TOOLS.extend(Tool(name=name, description=desc, input_schema=spec,
+                  annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False))
+             for name, (desc, spec) in LOCAL_TOOLS.items())
 TOOLS.extend(Tool(name=name, description=desc, input_schema=spec, annotations=ToolAnnotations(read_only_hint=name=="get_backup_status", destructive_hint=False))
              for name, (desc, spec) in BACKUP_TOOLS.items())
 TOOLS.extend(Tool(name=name, description=desc, input_schema=spec, annotations=ToolAnnotations(read_only_hint=True, destructive_hint=False))
@@ -175,6 +195,16 @@ TOOLS += [Tool(name=name, description=desc, input_schema=spec, annotations=ToolA
 TOOLS += [Tool(name=name, description=desc, input_schema=spec, annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=True)) for name, (desc, spec, _) in WRITES.items()]
 
 async def invoke(name: str, args: dict, client: SabyClient):
+    if name in print_forms.FORMS:
+        return await asyncio.to_thread(print_forms.render, name, args)
+    if name in LOCAL_TOOLS:
+        Draft202012Validator(LOCAL_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
+        if name == "setup_counterparty_lookup":
+            return parties.setup()
+        if name == "search_local_documents":
+            return await asyncio.to_thread(document_index.search, args)
+        if name == "read_trade_attachment":
+            return await asyncio.to_thread(attachment_import.extract, args)
     if name in BACKUP_TOOLS:
         Draft202012Validator(BACKUP_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
         if name == "prepare_monthly_backup":
@@ -186,6 +216,10 @@ async def invoke(name: str, args: dict, client: SabyClient):
         return backup.status()
     if name in OFFICE_TOOLS:
         Draft202012Validator(OFFICE_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
+        if name == "search_counterparty":
+            return await parties.search(args, client.http)
+        if name == "get_accounting_shift_payments":
+            return await shift_view.read_shift(args)
         if name in ("list_stock_documents","list_leave_documents"):
             return await documents.list_documents(client, {**args,"document_type":args.get("document_type","Отпуск")})
         if name in ("get_stock_balances","get_staff_leave","find_crm_leads"):
@@ -356,7 +390,7 @@ def validate_uri(params):
 async def read_resource(ctx, params):
     validate_uri(params)
     try:
-        data = monitor.notification_feed()
+        data = monitor.notification_feed(after=None)
     except SabyError as exc:
         data = {"status": "not_configured", "message": str(exc)}
     return types.ReadResourceResult(contents=[types.TextResourceContents(uri=FEED_URI, mime_type="application/json", text=json.dumps(data, ensure_ascii=False))])

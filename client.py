@@ -32,6 +32,7 @@ class SabyClient:
         self.http = http or httpx.AsyncClient(timeout=30, follow_redirects=False)
         self.own_http = http is None
         self.token: str | None = None
+        self.token_scope: tuple[str, str | None] | None = None
         self.token_until = 0.0
         self.lock = asyncio.Lock()
 
@@ -51,8 +52,10 @@ class SabyClient:
         async with self.lock:
             if self.token and time.monotonic() < self.token_until:
                 return self.token
+            credentials = self.service_credentials or self.credentials()
+            scope = (credentials.get("app_client_id", ""), os.getenv("SABY_STATE_DIR"))
             try:
-                response = await self.http.post(AUTH_URL, json=self.service_credentials or self.credentials())
+                response = await self.http.post(AUTH_URL, json=credentials)
             except httpx.HTTPError:
                 raise SabyError("Не удалось подключиться к серверу авторизации Saby.") from None
             if response.status_code != 200:
@@ -63,7 +66,7 @@ class SabyClient:
                 token = None
             if not isinstance(token, str) or not token:
                 raise SabyError("Saby не вернул токен доступа.")
-            self.token, self.token_until = token, time.monotonic() + 3600
+            self.token, self.token_until, self.token_scope = token, time.monotonic() + 3600, scope
             return token
 
     async def request(self, method: str, path: str, *, params: dict | None = None, body: dict | None = None) -> Any:

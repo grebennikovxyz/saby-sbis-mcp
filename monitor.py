@@ -129,7 +129,7 @@ async def collect_reports(db, org, now):
                 label = "Можно сдавать" if phase == "open" else "Срок прошел, проверьте статус"
                 extra = (f"Начало сдачи: {row['opens_on']}. {row['opening_basis']}"
                          if row["opens_on"] else "Дата начала сдачи не подтверждена")
-                category = "filing"
+                category = "filing" if phase == "open" else "overdue"
             elif phase == "opening_unknown" and date.fromisoformat(row["due"]) <= now.date() + timedelta(days=31):
                 label, extra = "Предстоит сдача", "Уточните дату начала сдачи для этой формы"
                 category = "unknown"
@@ -142,10 +142,20 @@ async def collect_reports(db, org, now):
 def notification_feed(after=0, limit=50):
     _, _, scope = profile()
     with closing(database(scope)) as db:
-        rows = db.execute("""SELECT id,kind,text,created FROM feed
-            WHERE id>? AND active=1 ORDER BY id LIMIT ?""", (after, limit + 1)).fetchall()
-        items = [dict(zip(("id", "kind", "text", "detected_at"), row)) for row in rows[:limit]]
-        return {"items": items, "next_cursor": items[-1]["id"] if items else after, "has_more": len(rows) > limit,
+        latest = after is None  # The MCP resource has no cursor, unlike get_notifications.
+        if latest:
+            rows = db.execute("""SELECT id,kind,text,created FROM feed
+                WHERE active=1 ORDER BY id DESC LIMIT ?""", (limit + 1,)).fetchall()
+        else:
+            rows = db.execute("""SELECT id,kind,text,created FROM feed
+                WHERE id>? AND active=1 ORDER BY id LIMIT ?""", (after, limit + 1)).fetchall()
+        page = rows[:limit]
+        if latest:
+            page.reverse()
+        items = [dict(zip(("id", "kind", "text", "detected_at"), row)) for row in page]
+        return {"items": items, "next_cursor": items[-1]["id"] if items else (after or 0),
+                "has_more": not latest and len(rows) > limit,
+                **({"has_earlier": len(rows) > limit} if latest else {}),
                 "last_checks": dict(db.execute("SELECT key,value FROM settings WHERE key LIKE 'check_%'"))}
 
 

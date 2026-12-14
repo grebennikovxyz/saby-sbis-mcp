@@ -27,10 +27,11 @@ class Catalog:
         self.manifest = manifest
         self.package = package
         self.skill = skill
-        self.guide = f"https://plugins.grebennikov.xyz/{repo}/"
+        self.guide = f"https://github.com/grebennikovxyz/{repo}#readme"
 
     def root(self, create=True):
-        base = Path(os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        base = Path(os.environ.get("SABY_STATE_DIR") or os.environ.get("LOCALAPPDATA")
+                    or os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
         root = base / "GrebennikovPlugins" / self.repo
         if create:
             root.mkdir(mode=0o700, parents=True, exist_ok=True)

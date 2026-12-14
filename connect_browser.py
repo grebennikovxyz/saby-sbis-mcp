@@ -28,3 +28,7 @@ def begin_plugin_connection():
     if any(os.environ.get(name) for name in ("SABY_APP_CLIENT_ID","SABY_APP_SECRET","SABY_SECRET_KEY")):
         return {"status":"environment_managed","message":"Реквизиты настроены в окружении процесса. Измените их в настройках установки."}
     return session.begin()
+
+
+if __name__ == "__main__":
+    session.interactive(begin_plugin_connection)

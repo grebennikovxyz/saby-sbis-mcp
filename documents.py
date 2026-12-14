@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Any
 
+import document_index
 from client import SabyClient, SabyError, rpc
 
 ACCOUNT_TYPES = ("СменаККМ", "ДокОтгрИсх", "ДокОтгрВх", "СчетВх", "СчетИсх", "АвансОтчет", "ПриходныйОрдер", "РасходныйОрдер", "КассовыйДень")
@@ -49,7 +50,11 @@ def registry_filter(args: dict) -> dict:
 
 
 def party_fields(party: dict) -> dict:
+    if not isinstance(party, dict):
+        return {}
     info = party.get("СвЮЛ") or party.get("СвФЛ") or {}
+    if not isinstance(info, dict):
+        return {}
     return {key: info[key] for key in ("ИНН", "КПП", "Название", "НазваниеПолное", "Фамилия", "Имя", "Отчество", "КодФилиала") if info.get(key)}
 
 
@@ -72,9 +77,12 @@ async def list_organizations(client: SabyClient, args: dict) -> dict:
 
 
 async def list_documents(client: SabyClient, args: dict) -> Any:
+    scope = document_index.scope()
     filt = {**registry_filter(args), "Тип": args["document_type"]}
     result = await rpc(client, "СБИС.СписокДокументов", {"Фильтр": filt})
-    return {"source": "Saby Бухгалтерия: документный API", "filter": {"document_type": args["document_type"], "date_from": args["date_from"], "date_to": args["date_to"]}, "result": redact(result), "note": "Одна страница. Для продолжения проверьте Навигация.ЕстьЕще."}
+    rows, _ = page_rows(result, "Документ")
+    page = {"source": "Saby Бухгалтерия: документный API", "filter": {"document_type": args["document_type"], "date_from": args["date_from"], "date_to": args["date_to"]}, "result": redact(result), "note": "Одна страница. Для продолжения проверьте Навигация.ЕстьЕще."}
+    return checked_page(page, rows, args, client, scope, document_type=args["document_type"])
 
 
 async def list_incoming(client: SabyClient, args: dict) -> dict:
@@ -82,6 +90,7 @@ async def list_incoming(client: SabyClient, args: dict) -> dict:
 
 
 async def event_registry(client: SabyClient, args: dict, registry: str) -> dict:
+    scope = document_index.scope()
     time_key, party_key = {
         "Входящие": ("received_at", "sender"),
         "Отправленные": ("sent_at", "recipient"),
@@ -99,13 +108,20 @@ async def event_registry(client: SabyClient, args: dict, registry: str) -> dict:
                       "title": doc.get("Название"), "number": doc.get("Номер"), "type": doc.get("Тип"),
                       "status": (row.get("Состояние") or {}).get("Название"), "organization": party_fields(doc.get("НашаОрганизация") or {}),
                       party_key: party_fields(doc.get("Контрагент") or {})})
-    return {"source": f"Saby ЭДО / {registry}", "items": items, "has_more": more,
+    page = {"source": f"Saby ЭДО / {registry}", "items": items, "has_more": more,
             "next_page": args.get("page", 0) + 1 if more else None}
+    direction = {"Входящие": "Входящий", "Отправленные": "Исходящий"}.get(registry)
+    return checked_page(page, [row["Документ"] for row in rows], args, client, scope, direction=direction)
 
 
 async def read_document(client: SabyClient, args: dict) -> Any:
+    scope = document_index.scope()
     result = await rpc(client, "СБИС.ПрочитатьДокумент", {"Документ": {"Идентификатор": args["document_id"]}})
-    return {"source": "Saby Бухгалтерия: документный API", "result": redact(result), "note": "Связанные документы можно прочитать по их идентификаторам."}
+    doc = result.get("Документ", result) if isinstance(result, dict) else None
+    if not isinstance(doc, dict) or str(doc.get("Идентификатор")).lower() != args["document_id"].lower():
+        raise SabyError("Saby не подтвердил идентификатор запрошенного документа.")
+    page = {"source": "Saby Бухгалтерия: документный API", "result": redact(result), "note": "Связанные документы можно прочитать по их идентификаторам."}
+    return checked_page(page, [doc], args, client, scope)
 
 
 def report_time(value):
@@ -132,8 +148,19 @@ def regulator_kind(doc):
 def same_organization(doc, args):
     org = party_fields(doc.get("НашаОрганизация") or {})
     if not org.get("ИНН"):
-        raise SabyError("Saby не указал ИНН владельца документа отчётности.")
+        raise SabyError("Saby не указал ИНН владельца документа.")
     return org["ИНН"] == args["inn"] and (not args.get("kpp") or org.get("КПП") == args["kpp"])
+
+
+def checked_page(page, docs, args, client, scope, **defaults):
+    # Validate the entire provider page before exposing or caching even one row.
+    if args.get("inn") and any(not same_organization(doc, args) for doc in docs):
+        raise SabyError("Saby вернул документ другой организации или не подтвердил КПП.")
+    if client is not None and getattr(client, "token_scope", None) != scope:
+        page["index_warning"] = "Профиль подключения изменился. Документы не добавлены в индекс."
+    elif warning := document_index.remember(docs, expected=scope, **defaults):
+        page["index_warning"] = warning
+    return page
 
 
 def notice_fields(doc):

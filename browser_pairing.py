@@ -119,9 +119,9 @@ class Pairing:
         if oauth_url:
             fragment["oauth"] = oauth_url
         return {"status":"key_required", "guide":self.catalog.guide,
-                "url":f"https://connect.plugins.grebennikov.xyz/{self.catalog.repo}/#" + encode(json.dumps(fragment).encode()),
+                "url":Path(__file__).resolve().with_name("connect.html").as_uri() + "#" + encode(json.dumps(fragment).encode()),
                 "expires_in_seconds":600, "next_tool":"finish_plugin_connection",
-                "next":"Откройте ссылку из личного чата. Верните зашифрованный код в исходный чат."}
+                "next":"Откройте ссылку на компьютере с плагином. Верните зашифрованный код в исходный личный чат."}
 
     def finish(self, code: str):
         match = re.fullmatch(r"GP1\.([a-f0-9]{32})\.([A-Za-z0-9_-]{512})\.([A-Za-z0-9_-]{38,25000})", code)
