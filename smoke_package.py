@@ -20,6 +20,11 @@ async def main():
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         listing = await session.list_tools()
+        assert {"check_plugin_updates", "confirm_installation"}.issubset({tool.name for tool in listing.tools})
+        update = await session.call_tool("check_plugin_updates", {"refresh": False})
+        assert not update.is_error
+        installed = json.loads((root / "plugin.json").read_bytes())["version"]
+        assert json.loads(update.content[0].text)["installed"] == installed
         assert {"list_ofd_cash_registers", "get_cash_shifts", "list_accounting_documents", "read_accounting_document",
                 "list_organizations", "list_reporting_events", "list_warehouses", "get_warehouse", "get_crm_lead_status",
                 "list_employees", "list_departments", "list_catalog", "list_service_staff", "get_service_availability",

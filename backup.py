@@ -102,7 +102,7 @@ def status():
         "default_folder": str(destination(None)) if configured else None,
         "services": SERVICES,
         "schedule": "Первое число, 03:00 Москва; пропущенный запуск при следующей работе агента.",
-        "scope": "Все организации приложения. Для банков и календаря — данные видимого браузерного профиля.",
+        "scope": "Все организации приложения. Для банков и календаря используются данные отдельного профиля Playwright.",
     }
     if configured and db_path().is_file():
         with state() as db:

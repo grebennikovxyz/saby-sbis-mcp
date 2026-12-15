@@ -44,6 +44,30 @@ CARD = """
   </dialog>"""
 
 
+OFD_ROW = """
+  <div class="shift-grid"><div data-qa="row" style="display:contents">
+    <div class="DateItem_template">
+      <span class="date_template" onclick="document.querySelector('dialog').showModal()">05.12.26</span>
+    </div>
+  </div></div>"""
+
+OFD_CARD = """
+  <dialog><div class="OFDShift-Dialog__container">
+    <div><span>Касса 1</span><span class="OFDShift-Dialog__kkmCompanySplitter">/</span>
+      <a class="OFDShift-Dialog__headerCompanyLink">ООО Пример</a></div>
+    <div><span>Смена 5 дек'26</span><span class="OFDShift-Dialog-mainTab__number">№&nbsp;&#65279; 71</span>
+      <span hidden class="OFDShift-Dialog-mainTab__number">№ 8</span></div>
+    <div class="rtl_RetailShiftCard">
+      <div><div></div><div><div><span>Наличные</span></div></div>
+        <div><span class="controls-DecoratorMoney"><span>1 200</span><span>,15</span></span></div></div>
+      <div><div></div><div><div><span>Эквайринг</span></div></div>
+        <div><span class="controls-DecoratorMoney">140</span></div></div>
+      <div><div></div><div><div><span>Безнал</span></div></div>
+        <div><span class="controls-DecoratorMoney">140</span></div></div>
+    </div>
+  </div></dialog>"""
+
+
 class TestShiftView(IsolatedAsyncioTestCase):
     def setUp(self):
         folder = self.enterContext(TemporaryDirectory())
@@ -128,6 +152,32 @@ class TestShiftPage(TestCase):
         self.assertEqual(result["shift_numbers"], ["71", "72"])
         self.assertNotIn("payments", result)
         self.assertNotIn("totals", result)
+
+    def test_ofd_date_only_requires_verified_card_before_reporting(self):
+        result = self.read(OFD_ROW + OFD_CARD)
+        self.assertEqual(result["shift_number"], "71")
+        self.assertEqual(result["payments"], {"Наличные": "1200.15", "Эквайринг": "140.00", "Безнал": "140.00"})
+        self.assertEqual(result["totals"], {})
+        for options in ({"organization": "ООО Пример 2"}, {"register": "Касса 10"}, {"shift_number": "7"}):
+            with self.subTest(options=options), self.assertRaisesRegex(SabyError, "реквизиты"):
+                self.read(OFD_ROW + OFD_CARD, **options)
+        with self.assertRaisesRegex(SabyError, "реквизиты"):
+            self.read(OFD_ROW + OFD_CARD.replace("5 дек", "6 дек"))
+
+    def test_ofd_never_guesses_between_two_date_only_rows_or_clicks_an_action(self):
+        unsafe = OFD_ROW.replace('<span class="date_template"', '<span role="button" class="date_template"')
+        for rows in (OFD_ROW * 2, unsafe):
+            with self.assertRaisesRegex(SabyError, "фильтр"):
+                self.read(rows + OFD_CARD, shift_number="71")
+
+    def test_ofd_short_date_cannot_identify_another_century(self):
+        with self.assertRaises(SabyError):
+            self.read(OFD_ROW + OFD_CARD, date="1926-12-05")
+
+    def test_redirect_before_click_never_yields_amounts(self):
+        html = '<script>history.replaceState({}, "", "/page/other")</script>' + OFD_ROW + OFD_CARD
+        with self.assertRaises(SabyError):
+            self.read(html)
 
     def test_refuse_wrong_card_even_when_row_matches(self):
         with self.assertRaisesRegex(SabyError, "реквизиты карточки"):

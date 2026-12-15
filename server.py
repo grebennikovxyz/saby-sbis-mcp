@@ -18,6 +18,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAn
 
 from client import SabyClient, SabyError
 import ledger
+from ego_browser import interactive_browser
 import ofd
 import documents
 import business
@@ -118,7 +119,7 @@ NOTICE_ID = {"inn": INN, "kpp": ORG_FILTER["kpp"], "document_id": UUID_S}
 OFFICE_TOOLS = {
     "search_counterparty": ("Поиск в Эльбе, затем при пустом результате в DaData. Только название или ИНН и КПП.",
                             parties.LOOKUP_SCHEMA),
-    "get_accounting_shift_payments": ("Разбивка оплат смены по карточке Бухгалтерии через Playwright. Только чтение.",
+    "get_accounting_shift_payments": ("Разбивка оплат смены по карточке Бухгалтерии в Playwright или ego lite. Только чтение.",
                                       shift_view.SHIFT_SCHEMA),
     "get_regulator_notice": ("Карточка входящего требования или письма по ИНН и UUID. Состояние, срок ответа, события и список вложений.",
                              schema(NOTICE_ID, ["inn", "document_id"])),
@@ -156,7 +157,7 @@ OFFICE_TOOLS = {
     "list_incoming_documents": ("Реестр входящих ЭДО по дате получения, организации и странице.", EVENT_SCHEMA),
     "list_sent_documents": ("Отправленные документы ЭДО, получатель, дата события и статус.", EVENT_SCHEMA),
     "list_counterparty_responses": ("Реестр ответов контрагентов по документам ЭДО, дата события и статус.", EVENT_SCHEMA),
-    "get_bank_balances": ("Остатки по счетам всех банков в таблице Бухгалтерии Saby и статус обмена. Нужен отдельный браузерный вход.", schema({})),
+    "get_bank_balances": ("Остатки по счетам всех банков в Бухгалтерии Saby и статус обмена. Использует выбранный браузер.", schema({})),
     "get_report_calendar": ("Формы, статус, начало и крайний срок сдачи по таблице Сдано | не сдано. organization — название строки организации.",
                             schema({"organization": S})),
     "get_notifications": ("Уведомления текущего локального профиля после номера after. Возвращает курсор и результат последних проверок.",
@@ -219,7 +220,7 @@ async def invoke(name: str, args: dict, client: SabyClient):
         if name == "search_counterparty":
             return await parties.search(args, client.http)
         if name == "get_accounting_shift_payments":
-            return await shift_view.read_shift(args)
+            return await shift_view.read_shift(args, browser=interactive_browser())
         if name in ("list_stock_documents","list_leave_documents"):
             return await documents.list_documents(client, {**args,"document_type":args.get("document_type","Отпуск")})
         if name in ("get_stock_balances","get_staff_leave","find_crm_leads"):
@@ -258,9 +259,9 @@ async def invoke(name: str, args: dict, client: SabyClient):
         if name == "list_counterparty_responses":
             return await documents.event_registry(client, args, "Ответы контрагента")
         if name == "get_report_calendar":
-            return await account_views.report_calendar(args.get("organization"))
+            return await account_views.report_calendar(args.get("organization"), browser=interactive_browser())
         if name == "get_bank_balances":
-            return await account_views.bank_balances()
+            return await account_views.bank_balances(browser=interactive_browser())
         return monitor.notification_feed(**args)
     if name in DOC_TOOLS:
         Draft202012Validator(DOC_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
@@ -356,8 +357,8 @@ async def call_tool(ctx, params):
     client = SabyClient()
     try:
         result = await invoke(params.name, params.arguments or {}, client)
-        if params.name == "setup_saby":
-            result.update(catalog.notice_fields())
+        if isinstance(result, dict) and "plugin_update" not in result:
+            result.update(await asyncio.to_thread(catalog.notice_fields))
         if isinstance(result, CallToolResult):
             return result
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False, default=str))])

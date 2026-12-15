@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from playwright.async_api import Error as BrowserError, async_playwright
 
 import account_views
+import ego_browser
 from client import SabyError
 
 
@@ -27,13 +28,13 @@ SHIFT_SCHEMA = {
     "required": ["organization", "register", "date"],
 }
 TOTALS = {"выручка", "приход", "возврат прихода", "возврат расчета", "возврат расчёта"}
-PAYMENTS = {"наличные", "наличными", "эквайринг", "безналичные", "безналичными", "банковская карта",
+PAYMENTS = {"наличные", "наличными", "эквайринг", "безнал", "безналичные", "безналичными", "банковская карта",
             "картой", "сбп", "qr-сбп", "qr-терминал", "интернет", "сертификат", "бонусы", "кредит"}
 DETAILS = {"открытие", "закрытие", "открыта", "закрыта", "чеков", "количество чеков", "старший смены"}
 MONEY = re.compile(r"([−-]? ?(?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+)(?:[.,][0-9]{1,2})?) ?(?:₽|руб\.?|р\.|RUB)?")
 FILTER_NAMES = {"organization": "Организация", "register": "Касса", "date": "Дата"}
-ROWS = '[data-qa="row"]:visible, tr:has(td):visible, [role="row"]:visible'
-PANELS = 'dialog:visible, [role="dialog"]:visible, .controls-Popup:visible, .controls-SlidingPanel:visible'
+DATE_CELL = '.shift-grid [data-qa="row"] .DateItem_template .date_template'
+ROWS = f'{DATE_CELL}:visible, [data-qa="row"]:visible, tr:has(td):visible, [role="row"]:visible'
 
 
 def parse_fields(pairs):
@@ -105,33 +106,49 @@ async def read_page(page, args):
     check_page(page)
     await page.locator(ROWS + ', [aria-label="Фильтры"]:visible, [role="search"]:visible').first.wait_for(timeout=20000)
     applied = await apply_filters(page, args)
-    unsupported = [name for key, name in FILTER_NAMES.items() if key not in applied]
-    notice = (" Не удалось применить фильтры: " + ", ".join(unsupported) + ".") if unsupported else ""
     try:
         await page.locator(ROWS).first.wait_for(timeout=12000)
     except BrowserError:
-        raise SabyError("В реестре смен не видны строки. Проверьте фильтры." + notice) from None
+        raise SabyError("В реестре смен не видны строки. Проверьте фильтры.") from None
     check_page(page)
-    request = {**args, "day": date.fromisoformat(args["date"]).strftime("%d.%m.%Y")}
-    selection = await page.evaluate(SCRIPT, request)
+    selection = await page.evaluate(SCRIPT, request_for(args))
+    check_page(page)
+    return result_for(args, applied, selection)
+
+
+def request_for(args):
+    day = date.fromisoformat(args["date"])
+    return {**args, "day": day.strftime("%d.%m.%Y"), "shortDay": day.strftime("%d.%m.%y"),
+            "month": account_views.MONTHS[day.month - 1], "url": SHIFT_URL, "dateCell": DATE_CELL}
+
+
+def result_for(args, applied, selection):
+    unsupported = [name for key, name in FILTER_NAMES.items() if key not in applied]
+    notice = (" Использованы текущие фильтры кабинета для полей " + ", ".join(unsupported) + ".") if unsupported else ""
     base = {**args, "source": SHIFT_URL, "applied_filters": applied,
             "coverage": "Проверены загруженные строки. Только распознанные способы оплаты, без суммирования." + notice}
     if "choices" in selection:
         return {**base, "status": "choice_required", "shift_numbers": selection["choices"]}
+    if selection.get("ambiguousDate"):
+        raise SabyError("В списке несколько смен за этот день без номеров. Выберите кассу в фильтре Бухгалтерии или проверьте карточку вручную.")
     if not selection.get("opened"):
         raise SabyError("Не удалось однозначно выбрать смену. Проверьте дату, организацию и кассу в фильтрах." + notice)
     number = selection["opened"]
-    await page.locator(PANELS).filter(has_text=re.compile(r"смена\s*(?:№|#)?\s*\d+", re.I)).first.wait_for(timeout=15000)
-    check_page(page)
-    card = await page.evaluate(SCRIPT, {**request, "card": number})
-    if not card:
+    card = selection.get("card")
+    if not card or not isinstance(number, str) or not re.fullmatch(r"[0-9]{1,16}", number) or (
+        args.get("shift_number") and args["shift_number"] != number
+    ):
         raise SabyError("Не совпали реквизиты карточки смены. Проверьте организацию, кассу, дату и номер.")
     return {**base, "status": "ok", "shift_number": number, "state": card["state"],
             "observed_at": datetime.now(account_views.MOSCOW).isoformat(timespec="seconds"),
             **parse_fields(card["pairs"])}
 
 
-async def read_shift(args: dict) -> dict:
+async def read_shift(args: dict, *, browser="playwright") -> dict:
+    if browser == "ego":
+        ready = DATE_CELL + ', [data-qa="row"], tr:has(td), [role="row"]'
+        selection = await ego_browser.read(SHIFT_URL, ready, SCRIPT, request_for(args))
+        return result_for(args, [], selection)
     if not (account_views.profile_root() / "saby-browser").is_dir():
         raise SabyError("Войдите в отдельный профиль Бухгалтерии через account_views.py --login.")
     try:

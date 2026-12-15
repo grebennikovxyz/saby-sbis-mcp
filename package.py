@@ -7,7 +7,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 root = Path(__file__).resolve().parent
 files = [".codex-plugin/plugin.json", "plugin.json", "mcp.json", "pyproject.toml", "uv.lock", "client.py", "business.py", "document_files.py", "regulator.py", "statement.py", "business_reports.py", "backup.py", "backup_sources.py", "documents.py", "ofd.py", "ledger.py", "browser_pairing.py", "connect_browser.py", "plugin_catalog.py", "server.py", "account_views.py", "account_view.js", "monitor.py", "skills/saby-presto/SKILL.md", "README.md", "BACKUPS.md", "ROADMAP.md", "LICENSE", "smoke.py"]
-files.extend(["connect.html", "connect.js", "connect.css",
+files.extend(["connect.html", "connect.js", "connect.css", "ego_browser.py",
               "attachment_import.py", "document_index.py", "parties.py", "print_forms.py",
               "print_m2.py", "print_payment.py", "print_trade.py", "shift_view.py", "shift_view.js", "AUDIT.md"])
 dist = root / "dist"

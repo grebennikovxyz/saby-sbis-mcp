@@ -12,6 +12,7 @@ import sqlite3
 
 from playwright.async_api import async_playwright, Error as BrowserError
 from client import SabyError
+import ego_browser
 
 BANK_URL = "https://bu.saby.ru/page/money-bank-accounts"
 CALENDAR_URL = "https://bu.saby.ru/page/ereport-summary"
@@ -56,34 +57,21 @@ async def profile_lock():
         db.close()
 
 
-async def loaded_rows(page, kind, ready):
-    # Saby virtualizes long tables. Read each rendered viewport before moving on.
-    locator = page.locator(ready).first
-    scroll = """(node, move) => {
-        for (let el = node; el; el = el.parentElement) {
-            const style = getComputedStyle(el);
-            if (!/auto|scroll/.test(style.overflowY) || el.scrollHeight <= el.clientHeight + 2) continue;
-            const before = el.scrollTop;
-            if (move) el.scrollTop += Math.max(1, Math.floor(el.clientHeight * .8));
-            return [before, el.scrollTop, el.scrollHeight, el.clientHeight];
-        }
-        return null;
-    }"""
-    items = {}
-    for _ in range(250):
-        for row in await page.evaluate(SCRIPT, kind):
-            identity = row["row_id"] if kind == "banks" else (row["organization"], row["column_id"])
-            items[identity] = row
-        position = await locator.evaluate(scroll, True)
-        if not position or position[0] == position[1]:
-            return list(items.values())
-        await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-    raise SabyError("Список слишком велик для одного просмотра. Сузьте фильтр в профиле Бухгалтерии.")
-
-
-async def snapshot(kind):
+async def snapshot(kind, *, browser="playwright"):
     url, ready = ((BANK_URL, '[data-qa="money-bank-purseTree-name"]') if kind == "banks"
                   else (CALENDAR_URL, '.EventsTable__GridBase__Head__TextBlock[title]'))
+    query = {"kind": kind, "url": url, "ready": ready}
+    if browser == "ego":
+        target = '[data-qa="row"] [column-key]' if kind == "calendar" else ready
+        rows = await ego_browser.read(url, target, SCRIPT, query)
+    else:
+        rows = await playwright_rows(url, ready, query)
+    if not isinstance(rows, list) or not rows:
+        raise SabyError("Не удалось прочитать таблицу Saby целиком. Проверьте раздел и фильтры в выбранном браузере.")
+    return rows
+
+
+async def playwright_rows(url, ready, query):
     if not (profile_root() / "saby-browser").is_dir():
         raise SabyError("Для просмотра Бухгалтерии войдите один раз через account_views.py --login в профиле этого пользователя.")
     try:
@@ -96,20 +84,17 @@ async def snapshot(kind):
                 if page.url.split("?")[0].rstrip("/") != url:
                     raise SabyError("Проверьте вход в Бухгалтерию и доступ к выбранному разделу.")
                 await page.locator('[data-qa="row"]').first.wait_for(state="attached")
-                if kind == "calendar":
+                if query["kind"] == "calendar":
                     await page.locator('[data-qa="row"] [column-key]').first.wait_for(state="attached")
-                rows = await loaded_rows(page, kind, ready)
-                if not rows:
-                    raise SabyError("Таблица Saby не распознана или пуста. Проверьте раздел и фильтр организации.")
-                return rows
+                return await page.evaluate(SCRIPT, query)
             finally:
                 await context.close()
     except BrowserError:
         raise SabyError("Не удалось прочитать таблицу Saby. Проверьте вход, доступ, наличие браузера и свободен ли отдельный профиль.") from None
 
 
-async def bank_balances():
-    accounts = await snapshot("banks")
+async def bank_balances(*, browser="playwright"):
+    accounts = await snapshot("banks", browser=browser)
     for account in accounts:
         account.pop("row_id", None)
         account["balance_display"] = account["balance"]
@@ -166,9 +151,9 @@ def report_windows():
         raise SabyError("Проверьте файл SABY_REPORT_WINDOWS: организацию, форму, даты, источник и дубли.") from None
 
 
-async def report_calendar(organization=None, today=None):
+async def report_calendar(organization=None, today=None, *, browser="playwright"):
     today = today or datetime.now(MOSCOW).date()
-    rows = await snapshot("calendar")
+    rows = await snapshot("calendar", browser=browser)
     rules = report_windows()
     reports = []
     for item in rows:
