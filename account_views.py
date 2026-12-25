@@ -151,9 +151,20 @@ def report_windows():
         raise SabyError("Проверьте файл SABY_REPORT_WINDOWS: организацию, форму, даты, источник и дубли.") from None
 
 
-async def report_calendar(organization=None, today=None, *, browser="playwright"):
+def attention_reports(rows):
+    keys = ("organization", "title", "status", "phase", "due", "opens_on", "opening_basis")
+    items = [{key: row[key] for key in keys} for row in rows
+             if row["phase"] in ("overdue", "open", "opening_unknown", "check_status")]
+    return sorted(items, key=lambda row: row["due"])
+
+
+async def report_calendar(organization=None, today=None, *, browser="playwright", attention_only=False):
     today = today or datetime.now(MOSCOW).date()
     rows = await snapshot("calendar", browser=browser)
+    return calendar_result(rows, organization, today, attention_only=attention_only)
+
+
+def calendar_result(rows, organization, today, *, attention_only=False):
     rules = report_windows()
     reports = []
     for item in rows:
@@ -170,7 +181,8 @@ async def report_calendar(organization=None, today=None, *, browser="playwright"
         status = item["status"]
         if not item["has_event"]:
             phase = "assignment_unconfirmed"
-        elif status and status.casefold() in ("отчет сдан", "отчёт сдан", "принято", "принят"):
+        elif status and all(label.strip().casefold() in ("отчет сдан", "отчёт сдан", "принято", "принят")
+                            for label in status.split(" / ")):
             phase = "filed"
         elif status not in ("Не создано", "Не создан", "Черновик", "Подготовлен"):
             phase = "check_status"
@@ -186,6 +198,8 @@ async def report_calendar(organization=None, today=None, *, browser="playwright"
                         "opening_basis": basis, "phase": phase})
     if organization and not reports:
         raise SabyError("Организация не найдена среди загруженных строк календаря. Проверьте название и фильтры.")
+    if attention_only:
+        reports = attention_reports(reports)
     return {"source": CALENDAR_URL, "as_of": today.isoformat(), "reports": reports,
             "coverage": "Загруженные строки и периоды таблицы Сдано | не сдано. Пустая ячейка не подтверждает обязанность."}
 

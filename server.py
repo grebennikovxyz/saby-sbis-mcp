@@ -18,6 +18,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAn
 
 from client import SabyClient, SabyError
 import ledger
+import attention
 from ego_browser import interactive_browser
 import ofd
 import documents
@@ -126,6 +127,9 @@ REPORT_SCHEMA = schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_
 EXPORT_PAGE = {"offset":PAGE, "limit":{"type":"integer","minimum":1,"maximum":500}}
 NOTICE_ID = {"inn": INN, "kpp": ORG_FILTER["kpp"], "document_id": UUID_S}
 OFFICE_TOOLS = {
+    "get_attention_summary": ("Что требует внимания по ИНН своей организации. Сроки и неясные статусы в календаре, требования ФНС и письма госорганов за последние days дней (по умолчанию 30). limit на раздел. Всегда проверяйте status обоих источников.",
+        schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "days": {"type": "integer", "minimum": 1, "maximum": 90},
+                "limit": BRIEF_LIMIT}, ["inn"])),
     "search_counterparty": ("Поиск в Эльбе, затем при пустом результате в DaData. Только название или ИНН и КПП.",
                             parties.LOOKUP_SCHEMA),
     "get_accounting_shift_payments": ("Разбивка оплат смены по карточке Бухгалтерии в Playwright или ego lite. Только чтение.",
@@ -168,8 +172,8 @@ OFFICE_TOOLS = {
     "list_sent_documents": ("Отправленные ЭДО, дата события и статус. party_inn фильтрует получателя.", REGISTRY_SCHEMA),
     "list_counterparty_responses": ("Ответы контрагентов по ЭДО. party_inn фильтрует контрагента.", REGISTRY_SCHEMA),
     "get_bank_balances": ("Остатки по счетам всех банков в Бухгалтерии Saby и статус обмена. Использует выбранный браузер.", schema({})),
-    "get_report_calendar": ("Формы, статус, начало и крайний срок сдачи по таблице Сдано | не сдано. organization — название строки организации.",
-                            schema({"organization": S})),
+    "get_report_calendar": ("Календарь по точному названию организации. attention_only оставляет открытые, просроченные и требующие проверки формы.",
+                            schema({"organization": S, "attention_only": BOOL})),
     "get_notifications": ("Уведомления текущего локального профиля после номера after. Возвращает курсор и результат последних проверок.",
                           schema({"after": PAGE, "limit": {"type": "integer", "minimum": 1, "maximum": 200}})),
 }
@@ -270,8 +274,11 @@ async def invoke(name: str, args: dict, client: SabyClient):
             return await documents.event_registry(client, args, "Отправленные")
         if name == "list_counterparty_responses":
             return await documents.event_registry(client, args, "Ответы контрагента")
+        if name == "get_attention_summary":
+            return await attention.summary(client, args)
         if name == "get_report_calendar":
-            return await account_views.report_calendar(args.get("organization"), browser=interactive_browser())
+            return await account_views.report_calendar(args.get("organization"), browser=interactive_browser(),
+                                                        attention_only=args.get("attention_only", False))
         if name == "get_bank_balances":
             return await account_views.bank_balances(browser=interactive_browser())
         return monitor.notification_feed(**args)

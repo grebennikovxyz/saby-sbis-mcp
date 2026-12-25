@@ -79,32 +79,35 @@ def fingerprint(data):
 async def page_results(fetch, args, *, cursor=False):
     if cursor:
         args = {"cursor": None, **args}
-    seen = set()
     continuations = set()
     while True:
         result = await fetch(args)
+        if not result["has_more"]:
+            yield result
+            return
+        key = "next_cursor" if cursor else "next_page"
+        if (not cursor and not result["items"]) or result.get(key) is None:
+            raise SabyError("Источник не вернул продолжение списка.")
+        token = fingerprint(result[key])
+        if token in continuations:
+            raise SabyError("Источник повторил указатель следующей страницы.")
+        continuations.add(token)
+        yield result
+        args = {**args, "cursor" if cursor else "page": result[key]}
+
+
+async def pages(fetch, args, *, cursor=False):
+    # Unbounded exports and monitors must also stop on repeated content.
+    # Bounded filtered searches can legitimately see the same few matches.
+    seen = set()
+    async for result in page_results(fetch, args, cursor=cursor):
         rows = result["items"]
         if rows:
             key = fingerprint(rows)
             if key in seen:
                 raise SabyError("Источник повторил страницу.")
             seen.add(key)
-        yield result
-        if not result["has_more"]:
-            return
-        key = "next_cursor" if cursor else "next_page"
-        if (not cursor and not rows) or result.get(key) is None:
-            raise SabyError("Источник не вернул продолжение списка.")
-        token = fingerprint(result[key])
-        if token in continuations:
-            raise SabyError("Источник повторил указатель следующей страницы.")
-        continuations.add(token)
-        args = {**args, "cursor" if cursor else "page": result[key]}
-
-
-async def pages(fetch, args, *, cursor=False):
-    async for result in page_results(fetch, args, cursor=cursor):
-        yield result["items"]
+        yield rows
 
 
 async def list_organizations(client: SabyClient, args: dict) -> dict:
@@ -239,6 +242,8 @@ def same_organization(doc, args):
     org = party_fields(doc.get("НашаОрганизация") or {})
     if not org.get("ИНН"):
         raise SabyError("Saby не указал ИНН владельца документа.")
+    if org["ИНН"] == args["inn"] and args.get("kpp") and not org.get("КПП"):
+        raise SabyError("Saby не подтвердил КПП владельца документа.")
     return org["ИНН"] == args["inn"] and (not args.get("kpp") or org.get("КПП") == args["kpp"])
 
 

@@ -20,6 +20,9 @@ async def main():
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         listing = await session.list_tools()
+        assert {"get_attention_summary", "search_incoming_documents"}.issubset({tool.name for tool in listing.tools})
+        for tool in ("get_attention_summary", "search_incoming_documents"):
+            assert (await session.call_tool(tool, {"inn": "invalid"})).is_error
         assert {"check_plugin_updates", "confirm_installation"}.issubset({tool.name for tool in listing.tools})
         update = await session.call_tool("check_plugin_updates", {"refresh": False})
         assert not update.is_error
