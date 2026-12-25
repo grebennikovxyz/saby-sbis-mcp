@@ -102,10 +102,18 @@ async def playwright_rows(url, ready, query):
         raise SabyError("Не удалось прочитать таблицу Saby. Проверьте вход, доступ, наличие браузера и свободен ли отдельный профиль.") from None
 
 
+def account_label(value):
+    def mask(match):
+        return "••" + re.sub(r"\D", "", match[0])[-4:]
+
+    return re.sub(r"\d(?:[\s.‐‑–—-]*\d){7,}", mask, " ".join(value.split()))
+
+
 async def bank_balances(*, browser="playwright"):
     accounts = await snapshot("banks", browser=browser)
     for account in accounts:
         account.pop("row_id", None)
+        account["account"] = account_label(account["account"])
         account["balance_display"] = account["balance"]
         value = "".join((account["balance"] or "").split()).replace(",", ".").replace("−", "-")
         match = re.fullmatch(r"(-?[0-9]+(?:\.[0-9]{1,2})?)(₽|RUB|USD|EUR|CNY|BYN|KZT)?", value)
@@ -144,8 +152,7 @@ async def statement_totals(as_of=None, *, browser="playwright"):
         if index == 0 and "account" not in row:
             totals = amounts
         elif index and isinstance(row.get("account"), str) and row["account"].strip():
-            label = re.sub(r"\d{8,}", lambda m: "••" + m[0][-4:], " ".join(row["account"].split()))
-            accounts.append({"account": label, **amounts})
+            accounts.append({"account": account_label(row["account"]), **amounts})
         else:
             raise SabyError("Не удалось однозначно определить итог дня в выписке.")
     return {"source": STATEMENTS_URL, "observed_at": datetime.now(MOSCOW).isoformat(timespec="seconds"),

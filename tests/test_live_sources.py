@@ -58,6 +58,24 @@ class StockApiTests(IsolatedAsyncioTestCase):
         self.assertEqual(len(result["items"]), 1)
         self.assertEqual(self.client.request.await_args.kwargs["params"]["priceListIds"], "[2]")
 
+    async def test_scope_conflicts_partial_price_list_and_integer_json_numbers(self):
+        item = {"nomenclature": 7, "balance": 12}
+        wrong = {**WAREHOUSES, "warehouses": [{"id": 18, "companyId": 8}]}
+        for directory, body in ((wrong, {"balances": [item]}),
+                                (WAREHOUSES, {"balances": [{**item, "warehouseId": 19}]}),
+                                (WAREHOUSES, {"balances": [{**item, "companyId": 8}]}),
+                                (WAREHOUSES, {"balances": [item], "outcome": {"hasMore": True}})):
+            with self.subTest(reply=body), self.assertRaises(SabyError):
+                self.client.request.side_effect = [directory, body]
+                await self.call({"price_list_id": 2})
+        self.client.request.side_effect = [WAREHOUSES, {"balances": [item]}] * 2
+        price = await self.call({"price_list_id": 2})
+        with self.subTest(unknown_price=True):
+            self.assertFalse(price["complete"])
+        checked = await self.call({"item_ids": [7.0], "offset": 0.0, "limit": 1.0})
+        self.assertTrue(checked["complete"])
+        self.assertEqual(self.client.request.await_args.kwargs["params"]["nomenclatures"], "[7]")
+
     async def test_reject_mixed_sources_wrong_warehouse_and_unrequested_item(self):
         for args in ({}, {"price_list_id": 3, "item_ids": [4]}, {"item_ids": [4, 4]}, {"item_ids": [True]}):
             with self.assertRaises(ValidationError):
@@ -103,6 +121,17 @@ class StatementViewTests(IsolatedAsyncioTestCase):
                 with self.assertRaises(SabyError):
                     await server.invoke(TOOL, {"as_of": DAY}, None)
 
+    async def test_mask_grouped_numbers_in_both_views(self):
+        for separator in (" ", "\xa0", ".", "-", ""):
+            label = "Банк " + separator.join(["1234", "5678", "9012", "3456", "7890"])
+            day = {"date": DAY, "opening": "1", "received": "", "spent": "", "closing": "1"}
+            with patch("ego_browser.read", return_value=[day, {**day, "account": label}]) as read:
+                response = await server.invoke(TOOL, {}, None)
+                self.assertEqual(response["accounts"][0]["account"], "Банк ••7890")
+                read.return_value = [{"account": label, "balance": "12"}]
+                response = await server.invoke("get_bank_balances", {}, None)
+                self.assertEqual(response["accounts"][0]["account"], "Банк ••7890")
+
     async def test_real_grid_uses_day_totals_and_expanded_accounts_separately(self):
         def cells(tags):
             return "".join(f'<div data-qa="cell">{t}</div>' for t in tags)
@@ -121,7 +150,7 @@ class StatementViewTests(IsolatedAsyncioTestCase):
                   'document.querySelector(\'#detail\').removeAttribute(\'hidden\'), 100)">+</span>')
         parent = row("d2026-12-01#o7", heading("01") + expand, "50", "125.25", "25", "150.25")
         other = row("d2026-12-02#o7", heading("02"), "150.25", "10", "2", "158.25")
-        child = row("d2026-12-01#o7#c3", "Банк 12345678901234567890", "20", "100", "10", "110")
+        child = row("d2026-12-01#o7#c3", "Банк 1234 5678 9012 3456 7890", "20", "100", "10", "110")
         foreign = row("d2026-12-01#o71#c3", "Чужой банк", "100", "100", "0", "200")
         html = (f'<div class="controls-Grid"><div class="controls-GridReact__header">{columns}</div>'
                 f'{other}{parent}<div id="detail" hidden>{child}</div>{foreign}</div>'
@@ -141,7 +170,8 @@ class StatementViewTests(IsolatedAsyncioTestCase):
             self.assertEqual(result["totals"]["spent"], "25.00")
             self.assertEqual(len(result["accounts"]), 1)
             self.assertEqual(result["accounts"][0]["closing"], "110.00")
-            self.assertNotIn("12345678", str(result))
+            with self.subTest(masked=True):
+                self.assertNotIn("1234", str(result))
             self.assertNotIn("Чужой", str(result))
             self.assertEqual((await server.invoke(TOOL, {}, None))["date"], "2026-12-02")
             with self.assertRaises(SabyError):
@@ -149,3 +179,25 @@ class StatementViewTests(IsolatedAsyncioTestCase):
             html = html.replace("Расход", "Сумма")
             with self.assertRaises(SabyError):
                 await server.invoke(TOOL, {}, None)
+
+        url, ready = account_views.VIEWS["statements"]
+        query = {"kind": "statements", "url": url, "ready": ready, "as_of": DAY}
+        html = html.replace("Сумма", "Расход")
+        async with account_views.async_playwright() as pw:
+            context = await fixture(pw)
+            try:
+                page = await context.new_page()
+                await page.goto(url)
+                rows = await page.evaluate(account_views.SCRIPT, query)
+                with self.subTest(masked_in_browser=True):
+                    self.assertEqual(rows[1]["account"], "Банк ••7890")
+                for change in ("this.previousElementSibling.innerText='02.12.26'",
+                               "document.querySelector('.controls-GridReact__header').children[7].innerText='Сумма'",
+                               "this.closest('[data-qa=row]').children[7].hidden=true"):
+                    with self.subTest(change=change):
+                        await page.goto(url)
+                        await page.evaluate("""change => document.querySelector('[data-qa=row-expander]').setAttribute(
+                            'onclick', change + ';document.querySelector("#detail").hidden=false')""", change)
+                        self.assertEqual(await page.evaluate(account_views.SCRIPT, query), [])
+            finally:
+                await context.close()
