@@ -63,6 +63,12 @@ class EgoRouting(IsolatedAsyncioTestCase):
         data = re.search(r'Buffer.from\("([a-zA-Z0-9+/=]+)", "base64"\)', first)
         self.assertEqual(json.loads(base64.b64decode(data[1]))["query"], query)
         self.assertIn(f'createTaskSpace("Saby {token}")', first)
+        for permission in ("notifications", "local-network-access"):
+            self.assertIn(permission, first)
+        self.assertLess(first.index("Browser.setPermission"), first.index("page.goto"))
+        self.assertIn('setting: "denied"', first)
+        self.assertIn('new URL(input.url).origin', first)
+        self.assertNotIn('setting: "granted"', first)
         self.assertIn(f'useTaskSpace("Saby {token}")', last)
         self.assertIn("task.finish", last)
         self.assertNotIn("takeOverTaskSpace", first + last)

@@ -15,7 +15,13 @@ from client import SabyError
 import ego_browser
 
 BANK_URL = "https://bu.saby.ru/page/money-bank-accounts"
+STATEMENTS_URL = "https://bu.saby.ru/page/money-bank-extracts"
 CALENDAR_URL = "https://bu.saby.ru/page/ereport-summary"
+VIEWS = {
+    "banks": (BANK_URL, '[data-qa="money-bank-purseTree-name"]'),
+    "calendar": (CALENDAR_URL, '.EventsTable__GridBase__Head__TextBlock[title]'),
+    "statements": (STATEMENTS_URL, '[data-qa="money-book__columns-date"]'),
+}
 MOSCOW = timezone(timedelta(hours=3))
 SCRIPT = Path(__file__).with_name("account_view.js").read_text(encoding="utf-8")
 
@@ -57,15 +63,18 @@ async def profile_lock():
         db.close()
 
 
-async def snapshot(kind, *, browser="playwright"):
-    url, ready = ((BANK_URL, '[data-qa="money-bank-purseTree-name"]') if kind == "banks"
-                  else (CALENDAR_URL, '.EventsTable__GridBase__Head__TextBlock[title]'))
+async def snapshot(kind, *, browser="playwright", as_of=None):
+    url, ready = VIEWS[kind]
     query = {"kind": kind, "url": url, "ready": ready}
+    if kind == "statements":
+        query["as_of"] = as_of
     if browser == "ego":
         target = '[data-qa="row"] [column-key]' if kind == "calendar" else ready
         rows = await ego_browser.read(url, target, SCRIPT, query)
     else:
         rows = await playwright_rows(url, ready, query)
+    if kind == "statements" and rows == []:
+        raise SabyError("Не удалось подтвердить итоги за день. Проверьте дату и фильтры в разделе «Банк / Выписки».")
     if not isinstance(rows, list) or not rows:
         raise SabyError("Не удалось прочитать таблицу Saby целиком. Проверьте раздел и фильтры в выбранном браузере.")
     return rows
@@ -104,6 +113,45 @@ async def bank_balances(*, browser="playwright"):
         account["currency"] = ("RUB" if match[2] == "₽" else match[2]) if match else None
     return {"source": BANK_URL, "observed_at": datetime.now(MOSCOW).isoformat(timespec="seconds"),
             "accounts": accounts, "coverage": "Строки загруженной таблицы с текущими фильтрами профиля. Валюта и дата выписки могут быть не указаны. Обмен — подпись Saby."}
+
+
+def statement_amount(value):
+    if isinstance(value, str):
+        value = " ".join(value.split()).replace("−", "-").replace(",", ".")
+        if not value:
+            return None
+        if re.fullmatch(r"(?:- ?)?(?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+)(?:\.[0-9]{1,2})?", value):
+            return format(Decimal(value.replace(" ", "")), ".2f")
+    raise SabyError("Не удалось прочитать сумму в выписке Saby.")
+
+
+async def statement_totals(as_of=None, *, browser="playwright"):
+    rows = await snapshot("statements", browser=browser, as_of=as_of)
+    day = rows[0].get("date") if isinstance(rows[0], dict) else None
+    if not isinstance(day, str) or not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day) or (as_of and as_of != day):
+        raise SabyError("Дата выписки не подтверждена.")
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise SabyError("Некорректная дата в выписке Saby.") from None
+    accounts = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("date") != day:
+            raise SabyError("Строки выписки относятся к разным датам.")
+        amounts = {key: statement_amount(row.get(key)) for key in ("opening", "received", "spent", "closing")}
+        if not any(value is not None for value in amounts.values()):
+            raise SabyError("Saby не показал суммы в строке выписки.")
+        if index == 0 and "account" not in row:
+            totals = amounts
+        elif index and isinstance(row.get("account"), str) and row["account"].strip():
+            label = re.sub(r"\d{8,}", lambda m: "••" + m[0][-4:], " ".join(row["account"].split()))
+            accounts.append({"account": label, **amounts})
+        else:
+            raise SabyError("Не удалось однозначно определить итог дня в выписке.")
+    return {"source": STATEMENTS_URL, "observed_at": datetime.now(MOSCOW).isoformat(timespec="seconds"),
+            "date": day, "totals": totals, "accounts": accounts, "complete": False,
+            "coverage": "Итог Saby при текущих фильтрах. Отдельно показаны только раскрытые строки счетов. "
+                        "Пустые суммы неизвестны. Свежую выписку у банка не запрашивали."}
 
 
 MONTHS = "янв фев мар апр май июн июл авг сен окт ноя дек".split()

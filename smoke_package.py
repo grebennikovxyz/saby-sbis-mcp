@@ -6,20 +6,28 @@ import json
 import os
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from pypdf import PdfReader
 
 
-async def main():
+async def main(state):
     root = Path(sys.argv[1]).resolve()
     config = json.loads((root / "mcp.json").read_text(encoding="utf-8"))["mcpServers"]["saby-presto"]
     args = [arg.replace("${PLUGIN_ROOT}", str(root)) for arg in config["args"]]
-    params = StdioServerParameters(command=config["command"], args=args, cwd=root, env=dict(os.environ))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("SABY_")}
+    env.update(SABY_STATE_DIR=state, SABY_ENABLE_WRITES="0")
+    params = StdioServerParameters(command=config["command"], args=args, cwd=root, env=env)
     async with stdio_client(params) as (reader, writer), ClientSession(reader, writer) as session:
         await session.initialize()
         listing = await session.list_tools()
+        readonly = {tool.name for tool in listing.tools if tool.annotations and tool.annotations.read_only_hint}
+        assert {"list_stock_companies", "list_stock_warehouses", "get_live_stock_balances",
+                "get_bank_statement_totals"}.issubset(readonly)
+        assert (await session.call_tool("get_bank_statement_totals", {"as_of": "2026-02-30"})).is_error
+        assert (await session.call_tool("get_live_stock_balances", {"company_id": 1, "warehouse_id": 1})).is_error
         assert {"get_attention_summary", "search_incoming_documents"}.issubset({tool.name for tool in listing.tools})
         for tool in ("get_attention_summary", "search_incoming_documents"):
             assert (await session.call_tool(tool, {"inn": "invalid"})).is_error
@@ -74,4 +82,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with TemporaryDirectory() as state:
+        asyncio.run(main(state))

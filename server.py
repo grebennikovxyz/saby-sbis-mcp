@@ -24,6 +24,7 @@ import ofd
 import documents
 import business
 import statement
+import stock
 import business_reports
 import document_files
 import regulator
@@ -127,6 +128,15 @@ REPORT_SCHEMA = schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_
 EXPORT_PAGE = {"offset":PAGE, "limit":{"type":"integer","minimum":1,"maximum":500}}
 NOTICE_ID = {"inn": INN, "kpp": ORG_FILTER["kpp"], "document_id": UUID_S}
 OFFICE_TOOLS = {
+    "list_stock_companies": ("Компании Saby Retail и их числовые коды для получения остатков.",
+        schema({"page": PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 100}})),
+    "list_stock_warehouses": ("Склады компании в Saby Retail. Принимает числовой код из list_stock_companies.",
+        schema({"company_id": ID, "page": PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 100}}, ["company_id"])),
+    "get_live_stock_balances": ("Текущие остатки по одному складу Retail. Берите warehouse_id из list_stock_warehouses. Укажите item_ids из поля id товаров list_catalog или price_list_id из list_price_lists.",
+        {**schema({**EXPORT_PAGE, "company_id": ID, "warehouse_id": ID, "price_list_id": ID,
+                   "item_ids": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100, "uniqueItems": True}},
+                  ["company_id", "warehouse_id"]),
+         "oneOf": [{"required": ["item_ids"]}, {"required": ["price_list_id"]}]}),
     "get_attention_summary": ("Что требует внимания по ИНН своей организации. Сроки и неясные статусы в календаре, требования ФНС и письма госорганов за последние days дней (по умолчанию 30). limit на раздел. Всегда проверяйте status обоих источников.",
         schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "days": {"type": "integer", "minimum": 1, "maximum": 90},
                 "limit": BRIEF_LIMIT}, ["inn"])),
@@ -172,6 +182,8 @@ OFFICE_TOOLS = {
     "list_sent_documents": ("Отправленные ЭДО, дата события и статус. party_inn фильтрует получателя.", REGISTRY_SCHEMA),
     "list_counterparty_responses": ("Ответы контрагентов по ЭДО. party_inn фильтрует контрагента.", REGISTRY_SCHEMA),
     "get_bank_balances": ("Остатки по счетам всех банков в Бухгалтерии Saby и статус обмена. Использует выбранный браузер.", schema({})),
+    "get_bank_statement_totals": ("Итоги дня из раздела «Банк / Выписки» с фильтрами выбранного браузера, без запроса в банк. Без as_of — последняя загруженная дата. Разбивка только по раскрытым счетам, не складывайте её с итогом.",
+        schema({"as_of": {**DATE_ISO, "pattern": "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$"}})),
     "get_report_calendar": ("Календарь по точному названию организации. attention_only оставляет открытые, просроченные и требующие проверки формы.",
                             schema({"organization": S, "attention_only": BOOL})),
     "get_notifications": ("Уведомления текущего локального профиля после номера after. Возвращает курсор и результат последних проверок.",
@@ -231,6 +243,10 @@ async def invoke(name: str, args: dict, client: SabyClient):
         return backup.status()
     if name in OFFICE_TOOLS:
         Draft202012Validator(OFFICE_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
+        if name in ("list_stock_companies", "list_stock_warehouses"):
+            return await stock.directory(client, args)
+        if name == "get_live_stock_balances":
+            return await stock.balances(client, args)
         if name == "search_counterparty":
             return await parties.search(args, client.http)
         if name == "get_accounting_shift_payments":
@@ -281,6 +297,8 @@ async def invoke(name: str, args: dict, client: SabyClient):
                                                         attention_only=args.get("attention_only", False))
         if name == "get_bank_balances":
             return await account_views.bank_balances(browser=interactive_browser())
+        if name == "get_bank_statement_totals":
+            return await account_views.statement_totals(args.get("as_of"), browser=interactive_browser())
         return monitor.notification_feed(**args)
     if name in DOC_TOOLS:
         Draft202012Validator(DOC_TOOLS[name][1], format_checker=FormatChecker()).validate(args)

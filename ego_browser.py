@@ -1,4 +1,4 @@
-"""Optional local ego lite transport for the three interactive accounting views."""
+"""Optional local ego lite transport for interactive accounting views."""
 import asyncio
 import base64
 import json
@@ -87,6 +87,18 @@ const reader = (
 const input = JSON.parse(Buffer.from("{payload}", "base64").toString("utf8"));
 const task = await createTaskSpace("{name}");
 const page = task.page("p1");
+// Scoped to this round and this origin. Reading the grid needs neither permission.
+const {{targetInfo}} = await page.cdp("Target.getTargetInfo");
+for (const name of ["notifications", "local-network-access"]) {{
+    try {{
+        await page.cdp("Browser.setPermission", {{
+            permission: {{name}}, setting: "denied", origin: new URL(input.url).origin,
+            browserContextId: targetInfo.browserContextId
+        }});
+    }} catch (error) {{
+        if (!String(error).includes("Invalid PermissionDescriptor")) throw error;
+    }}
+}}
 await page.goto(input.url);
 await page.waitForFunction(({{url, ready}}) =>
     location.origin + location.pathname.replace(/\\/+$/, "") === url &&

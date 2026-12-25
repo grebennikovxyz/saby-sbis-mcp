@@ -29,6 +29,8 @@ async def main(live):
         expected.update({"setup_counterparty_lookup", "search_counterparty", "search_local_documents",
                          "get_accounting_shift_payments", "read_trade_attachment", "print_invoice", "print_upd", "print_m2"})
         expected.update({"get_attention_summary", "search_incoming_documents"})
+        expected.update({"list_stock_companies", "list_stock_warehouses", "get_live_stock_balances",
+                         "get_bank_statement_totals"})
         if not expected.issubset(names):
             raise SystemExit("В списке MCP отсутствуют ожидаемые инструменты.")
         print(f"MCP stdio: {len(names)} инструментов")
