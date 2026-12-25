@@ -109,6 +109,15 @@ DATE_ISO = {"type": "string", "format": "date"}
 ORG_FILTER = {"inn": INN, "kpp": {"type": "string", "pattern": "^[0-9]{9}$"},
               "page": PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200}}
 EVENT_SCHEMA = schema({**ORG_FILTER, "date_from": DATE_ISO, "date_to": DATE_ISO}, ["date_from", "date_to"])
+REGISTRY_SCHEMA = schema({**EVENT_SCHEMA["properties"], "party_inn": INN}, ["date_from", "date_to"])
+SEARCH_TEXT = {"type": "string", "pattern": r"\S", "maxLength": 240}
+BRIEF_LIMIT = {"type": "integer", "minimum": 1, "maximum": 50}
+INBOX_SEARCH = {
+    **schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_ISO, "date_to": DATE_ISO,
+              "party_inn": INN, "party_name": SEARCH_TEXT, "number": SEARCH_TEXT, "limit": BRIEF_LIMIT},
+             ["inn", "date_from", "date_to"]),
+    "anyOf": [{"required": [key]} for key in ("party_inn", "party_name", "number")],
+}
 REPORT_CURSOR = schema({"event_id": UUID_S, "document_id": UUID_S, "event_at": {"type": "string", "maxLength": 19}},
                        ["event_id", "document_id", "event_at"])
 REPORT_SCHEMA = schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_ISO, "date_to": DATE_ISO,
@@ -154,9 +163,10 @@ OFFICE_TOOLS = {
     "list_employees": ("Справочник сотрудников выбранной организации, ФИО, должность и подразделение.", schema(ORG_FILTER, ["inn"])),
     "list_departments": ("Подразделения выбранной организации и их родительские разделы.", schema(ORG_FILTER, ["inn"])),
     "list_organizations": ("Свои организации и ИП в приложении Saby, реквизиты и признак подключения к ЭДО.", schema(ORG_FILTER)),
-    "list_incoming_documents": ("Реестр входящих ЭДО по дате получения, организации и странице.", EVENT_SCHEMA),
-    "list_sent_documents": ("Отправленные документы ЭДО, получатель, дата события и статус.", EVENT_SCHEMA),
-    "list_counterparty_responses": ("Реестр ответов контрагентов по документам ЭДО, дата события и статус.", EVENT_SCHEMA),
+    "search_incoming_documents": ("Найти входящие ЭДО по дате получения и точному номеру, ИНН или части названия отправителя. inn относится к своей организации. Сам читает до 10 страниц. При complete=false уточните поиск.", INBOX_SEARCH),
+    "list_incoming_documents": ("Реестр входящих ЭДО по дате получения. party_inn фильтрует отправителя.", REGISTRY_SCHEMA),
+    "list_sent_documents": ("Отправленные ЭДО, дата события и статус. party_inn фильтрует получателя.", REGISTRY_SCHEMA),
+    "list_counterparty_responses": ("Ответы контрагентов по ЭДО. party_inn фильтрует контрагента.", REGISTRY_SCHEMA),
     "get_bank_balances": ("Остатки по счетам всех банков в Бухгалтерии Saby и статус обмена. Использует выбранный браузер.", schema({})),
     "get_report_calendar": ("Формы, статус, начало и крайний срок сдачи по таблице Сдано | не сдано. organization — название строки организации.",
                             schema({"organization": S})),
@@ -252,6 +262,8 @@ async def invoke(name: str, args: dict, client: SabyClient):
             return await business.hr_directory(client, args, employees=name == "list_employees")
         if name == "list_incoming_documents":
             return await documents.list_incoming(client, args)
+        if name == "search_incoming_documents":
+            return await documents.search_incoming(client, args)
         if name == "list_organizations":
             return await documents.list_organizations(client, args)
         if name == "list_sent_documents":
