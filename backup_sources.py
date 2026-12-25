@@ -3,7 +3,6 @@
 import json
 import re
 from datetime import timedelta
-from hashlib import sha256
 from pathlib import Path
 from uuid import UUID
 
@@ -17,14 +16,15 @@ import ofd
 import statement
 from client import SabyError, rpc
 from document_files import attachment_archive
+from documents import fingerprint, pages
 
 SERVICES = {
     "organizations": "Свои организации и реквизиты",
     "edo": "Три реестра ЭДО за месяц, карточки документов и доступные ZIP последних редакций с вложениями и ЭП",
     "accounting": "Бухгалтерские документы, счета и поступления за месяц, карточки и доступные ZIP последних редакций",
     "reporting": "События и статусы отчётности за месяц по организациям",
-    "calendar": "Календарь отчётности в текущем браузерном профиле",
-    "banks": "Видимые банковские счета, состояние обмена и остатки на момент чтения",
+    "calendar": "Календарь отчётности в отдельном профиле Playwright",
+    "banks": "Банковские счета, состояние обмена и остатки в отдельном профиле Playwright на момент чтения",
     "hr": "Сотрудники, подразделения, реестр документов отпусков и подключённый отчёт об отпусках",
     "warehouses": "Справочник складов, реестры складских документов и подключённый отчёт об остатках",
     "retail": "Торговые точки, опубликованные прайсы и каталог, продажи за месяц",
@@ -34,36 +34,6 @@ SERVICES = {
     "ofd": "Реестр ККТ и фискальные смены за месяц",
     "exports": "Подготовленные пользователем файлы из папки месячного экспорта других разделов Saby",
 }
-
-
-def fingerprint(data):
-    return sha256(
-        json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
-    ).hexdigest()
-
-
-async def pages(fetch, args, *, cursor=False):
-    seen = set()
-    continuations = set()
-    while True:
-        result = await fetch(args)
-        rows = result["items"]
-        if rows:
-            key = fingerprint(rows)
-            if key in seen:
-                raise SabyError("Источник повторил страницу.")
-            seen.add(key)
-        yield rows
-        if not result["has_more"]:
-            return
-        key = "next_cursor" if cursor else "next_page"
-        if (not cursor and not rows) or result.get(key) is None:
-            raise SabyError("Источник не вернул продолжение списка.")
-        token = fingerprint(result[key])
-        if token in continuations:
-            raise SabyError("Источник повторил указатель следующей страницы.")
-        continuations.add(token)
-        args = {**args, "cursor" if cursor else "page": result[key]}
 
 
 async def retail_pages(client, path, args, *, catalog=False):
@@ -360,6 +330,7 @@ async def collect(kind, plan, client, start, end, observed, archive):
                     async for rows in pages(
                         lambda a, registry=registry: documents.event_registry(client, a, registry),
                         {**period, "page_size": 100},
+                        cursor=True,
                     ):
                         put(f"{label}/{registry}", rows)
                         ids.update(row["document_id"] for row in rows)

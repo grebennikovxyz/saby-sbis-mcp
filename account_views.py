@@ -12,9 +12,16 @@ import sqlite3
 
 from playwright.async_api import async_playwright, Error as BrowserError
 from client import SabyError
+import ego_browser
 
 BANK_URL = "https://bu.saby.ru/page/money-bank-accounts"
+STATEMENTS_URL = "https://bu.saby.ru/page/money-bank-extracts"
 CALENDAR_URL = "https://bu.saby.ru/page/ereport-summary"
+VIEWS = {
+    "banks": (BANK_URL, '[data-qa="money-bank-purseTree-name"]'),
+    "calendar": (CALENDAR_URL, '.EventsTable__GridBase__Head__TextBlock[title]'),
+    "statements": (STATEMENTS_URL, '[data-qa="money-book__columns-date"]'),
+}
 MOSCOW = timezone(timedelta(hours=3))
 SCRIPT = Path(__file__).with_name("account_view.js").read_text(encoding="utf-8")
 
@@ -56,34 +63,24 @@ async def profile_lock():
         db.close()
 
 
-async def loaded_rows(page, kind, ready):
-    # Saby virtualizes long tables. Read each rendered viewport before moving on.
-    locator = page.locator(ready).first
-    scroll = """(node, move) => {
-        for (let el = node; el; el = el.parentElement) {
-            const style = getComputedStyle(el);
-            if (!/auto|scroll/.test(style.overflowY) || el.scrollHeight <= el.clientHeight + 2) continue;
-            const before = el.scrollTop;
-            if (move) el.scrollTop += Math.max(1, Math.floor(el.clientHeight * .8));
-            return [before, el.scrollTop, el.scrollHeight, el.clientHeight];
-        }
-        return null;
-    }"""
-    items = {}
-    for _ in range(250):
-        for row in await page.evaluate(SCRIPT, kind):
-            identity = row["row_id"] if kind == "banks" else (row["organization"], row["column_id"])
-            items[identity] = row
-        position = await locator.evaluate(scroll, True)
-        if not position or position[0] == position[1]:
-            return list(items.values())
-        await page.evaluate("() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
-    raise SabyError("Список слишком велик для одного просмотра. Сузьте фильтр в профиле Бухгалтерии.")
+async def snapshot(kind, *, browser="playwright", as_of=None):
+    url, ready = VIEWS[kind]
+    query = {"kind": kind, "url": url, "ready": ready}
+    if kind == "statements":
+        query["as_of"] = as_of
+    if browser == "ego":
+        target = '[data-qa="row"] [column-key]' if kind == "calendar" else ready
+        rows = await ego_browser.read(url, target, SCRIPT, query)
+    else:
+        rows = await playwright_rows(url, ready, query)
+    if kind == "statements" and rows == []:
+        raise SabyError("Не удалось подтвердить итоги за день. Проверьте дату и фильтры в разделе «Банк / Выписки».")
+    if not isinstance(rows, list) or not rows:
+        raise SabyError("Не удалось прочитать таблицу Saby целиком. Проверьте раздел и фильтры в выбранном браузере.")
+    return rows
 
 
-async def snapshot(kind):
-    url, ready = ((BANK_URL, '[data-qa="money-bank-purseTree-name"]') if kind == "banks"
-                  else (CALENDAR_URL, '.EventsTable__GridBase__Head__TextBlock[title]'))
+async def playwright_rows(url, ready, query):
     if not (profile_root() / "saby-browser").is_dir():
         raise SabyError("Для просмотра Бухгалтерии войдите один раз через account_views.py --login в профиле этого пользователя.")
     try:
@@ -96,22 +93,27 @@ async def snapshot(kind):
                 if page.url.split("?")[0].rstrip("/") != url:
                     raise SabyError("Проверьте вход в Бухгалтерию и доступ к выбранному разделу.")
                 await page.locator('[data-qa="row"]').first.wait_for(state="attached")
-                if kind == "calendar":
+                if query["kind"] == "calendar":
                     await page.locator('[data-qa="row"] [column-key]').first.wait_for(state="attached")
-                rows = await loaded_rows(page, kind, ready)
-                if not rows:
-                    raise SabyError("Таблица Saby не распознана или пуста. Проверьте раздел и фильтр организации.")
-                return rows
+                return await page.evaluate(SCRIPT, query)
             finally:
                 await context.close()
     except BrowserError:
         raise SabyError("Не удалось прочитать таблицу Saby. Проверьте вход, доступ, наличие браузера и свободен ли отдельный профиль.") from None
 
 
-async def bank_balances():
-    accounts = await snapshot("banks")
+def account_label(value):
+    def mask(match):
+        return "••" + re.sub(r"\D", "", match[0])[-4:]
+
+    return re.sub(r"\d(?:[\s.‐‑–—-]*\d){7,}", mask, " ".join(value.split()))
+
+
+async def bank_balances(*, browser="playwright"):
+    accounts = await snapshot("banks", browser=browser)
     for account in accounts:
         account.pop("row_id", None)
+        account["account"] = account_label(account["account"])
         account["balance_display"] = account["balance"]
         value = "".join((account["balance"] or "").split()).replace(",", ".").replace("−", "-")
         match = re.fullmatch(r"(-?[0-9]+(?:\.[0-9]{1,2})?)(₽|RUB|USD|EUR|CNY|BYN|KZT)?", value)
@@ -119,6 +121,44 @@ async def bank_balances():
         account["currency"] = ("RUB" if match[2] == "₽" else match[2]) if match else None
     return {"source": BANK_URL, "observed_at": datetime.now(MOSCOW).isoformat(timespec="seconds"),
             "accounts": accounts, "coverage": "Строки загруженной таблицы с текущими фильтрами профиля. Валюта и дата выписки могут быть не указаны. Обмен — подпись Saby."}
+
+
+def statement_amount(value):
+    if isinstance(value, str):
+        value = " ".join(value.split()).replace("−", "-").replace(",", ".")
+        if not value:
+            return None
+        if re.fullmatch(r"(?:- ?)?(?:[0-9]+|[0-9]{1,3}(?: [0-9]{3})+)(?:\.[0-9]{1,2})?", value):
+            return format(Decimal(value.replace(" ", "")), ".2f")
+    raise SabyError("Не удалось прочитать сумму в выписке Saby.")
+
+
+async def statement_totals(as_of=None, *, browser="playwright"):
+    rows = await snapshot("statements", browser=browser, as_of=as_of)
+    day = rows[0].get("date") if isinstance(rows[0], dict) else None
+    if not isinstance(day, str) or not re.fullmatch(r"20[0-9]{2}-[0-9]{2}-[0-9]{2}", day) or (as_of and as_of != day):
+        raise SabyError("Дата выписки не подтверждена.")
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        raise SabyError("Некорректная дата в выписке Saby.") from None
+    accounts = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.get("date") != day:
+            raise SabyError("Строки выписки относятся к разным датам.")
+        amounts = {key: statement_amount(row.get(key)) for key in ("opening", "received", "spent", "closing")}
+        if not any(value is not None for value in amounts.values()):
+            raise SabyError("Saby не показал суммы в строке выписки.")
+        if index == 0 and "account" not in row:
+            totals = amounts
+        elif index and isinstance(row.get("account"), str) and row["account"].strip():
+            accounts.append({"account": account_label(row["account"]), **amounts})
+        else:
+            raise SabyError("Не удалось однозначно определить итог дня в выписке.")
+    return {"source": STATEMENTS_URL, "observed_at": datetime.now(MOSCOW).isoformat(timespec="seconds"),
+            "date": day, "totals": totals, "accounts": accounts, "complete": False,
+            "coverage": "Итог Saby при текущих фильтрах. Отдельно показаны только раскрытые строки счетов. "
+                        "Пустые суммы неизвестны. Свежую выписку у банка не запрашивали."}
 
 
 MONTHS = "янв фев мар апр май июн июл авг сен окт ноя дек".split()
@@ -166,9 +206,20 @@ def report_windows():
         raise SabyError("Проверьте файл SABY_REPORT_WINDOWS: организацию, форму, даты, источник и дубли.") from None
 
 
-async def report_calendar(organization=None, today=None):
+def attention_reports(rows):
+    keys = ("organization", "title", "status", "phase", "due", "opens_on", "opening_basis")
+    items = [{key: row[key] for key in keys} for row in rows
+             if row["phase"] in ("overdue", "open", "opening_unknown", "check_status")]
+    return sorted(items, key=lambda row: row["due"])
+
+
+async def report_calendar(organization=None, today=None, *, browser="playwright", attention_only=False):
     today = today or datetime.now(MOSCOW).date()
-    rows = await snapshot("calendar")
+    rows = await snapshot("calendar", browser=browser)
+    return calendar_result(rows, organization, today, attention_only=attention_only)
+
+
+def calendar_result(rows, organization, today, *, attention_only=False):
     rules = report_windows()
     reports = []
     for item in rows:
@@ -185,7 +236,8 @@ async def report_calendar(organization=None, today=None):
         status = item["status"]
         if not item["has_event"]:
             phase = "assignment_unconfirmed"
-        elif status and status.casefold() in ("отчет сдан", "отчёт сдан", "принято", "принят"):
+        elif status and all(label.strip().casefold() in ("отчет сдан", "отчёт сдан", "принято", "принят")
+                            for label in status.split(" / ")):
             phase = "filed"
         elif status not in ("Не создано", "Не создан", "Черновик", "Подготовлен"):
             phase = "check_status"
@@ -201,6 +253,8 @@ async def report_calendar(organization=None, today=None):
                         "opening_basis": basis, "phase": phase})
     if organization and not reports:
         raise SabyError("Организация не найдена среди загруженных строк календаря. Проверьте название и фильтры.")
+    if attention_only:
+        reports = attention_reports(reports)
     return {"source": CALENDAR_URL, "as_of": today.isoformat(), "reports": reports,
             "coverage": "Загруженные строки и периоды таблицы Сдано | не сдано. Пустая ячейка не подтверждает обязанность."}
 

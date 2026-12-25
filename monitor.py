@@ -17,7 +17,7 @@ import httpx
 
 from account_views import MOSCOW, profile_root, report_calendar
 from client import SabyClient, SabyError, app_id
-from documents import list_incoming, reporting_events
+from documents import list_incoming, pages, reporting_events
 
 
 def profile():
@@ -59,25 +59,15 @@ async def collect_incoming(db, client, inn, org, now):
     start = date.fromisoformat(previous) - timedelta(days=1) if previous else today - timedelta(days=6)
     while start <= today:
         end = min(today, start + timedelta(days=6))
-        page = 0
-        seen_pages = set()
-        while True:
-            data = await list_incoming(client, {"inn": inn, "date_from": start.isoformat(), "date_to": end.isoformat(),
-                                               "page": page, "page_size": 100})
-            signature = tuple(item["document_id"] for item in data["items"])
-            if signature in seen_pages:
-                raise SabyError("Страница реестра повторилась. Чтение продолжится со следующей проверкой.")
-            seen_pages.add(signature)
+        args = {"inn": inn, "date_from": start.isoformat(), "date_to": end.isoformat(), "page_size": 100}
+        async for rows in pages(lambda a: list_incoming(client, a), args, cursor=True):
             with db:
-                for item in data["items"]:
+                for item in rows:
                     if item["organization"].get("ИНН") != inn:
                         raise SabyError("Реестр вернул документ вне выбранной организации или без ИНН.")
                     title = item["title"] or item["type"] or "Документ"
                     text = f"{org} · Входящий документ ЭДО\n{title}\nПолучен: {item['received_at'] or 'время не указано'}"
                     add_event(db, "doc:" + item["document_id"], "incoming", text, now)
-            if not data["has_more"]:
-                break
-            page += 1
         with db:
             db.execute("""INSERT INTO settings VALUES('inbox_date',?)
                 ON CONFLICT(key) DO UPDATE SET value=max(value,excluded.value)""", (end.isoformat(),))
@@ -93,11 +83,9 @@ async def collect_regulators(db, client, inn, org, now):
     while start <= today:
         end = min(start + timedelta(days=6), today)
         args = {"inn": inn, "date_from": start.isoformat(), "date_to": end.isoformat(), "page_size": 50}
-        seen = set()
-        while True:
-            page = await reporting_events(client, args, notices_only=True)
+        async for rows in pages(lambda a: reporting_events(client, a, notices_only=True), args, cursor=True):
             with db:
-                for item in page["items"]:
+                for item in rows:
                     if item["organization"].get("ИНН") != inn:
                         raise SabyError("Не подтверждена организация документа госоргана.")
                     kind = "Требование ФНС" if item["notice_kind"] == "fns_demand" else "Письмо госоргана"
@@ -106,14 +94,6 @@ async def collect_regulators(db, client, inn, org, now):
                     text = (f"{org} · {kind}\n{item['title'] or kind}\nОтправитель: {sender}\n"
                             f"Событие: {item['event_at']} · {item['status'] or 'статус не указан'}\nСрок ответа: {due}\nДокумент: {item['document_id']}")
                     add_event(db, "regulator:" + item["document_id"], "regulator", text, now)
-            if not page["has_more"]:
-                break
-            cursor = page["next_cursor"]
-            signature = json.dumps(cursor, sort_keys=True)
-            if not cursor or signature in seen:
-                raise SabyError("Saby повторил страницу документов госорганов.")
-            seen.add(signature)
-            args["cursor"] = cursor
         with db:
             db.execute("INSERT OR REPLACE INTO settings VALUES('regulator_date_v2',?)", (end.isoformat(),))
         start = end + timedelta(days=1)

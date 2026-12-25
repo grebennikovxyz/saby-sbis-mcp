@@ -13,6 +13,8 @@ import time
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+WEEK = 7 * 24 * 60 * 60
+
 
 def stable(value):
     if isinstance(value, str) and re.fullmatch(r"(?:0|[1-9][0-9]{0,5})(?:\.(?:0|[1-9][0-9]{0,5})){2}", value):
@@ -113,8 +115,13 @@ class Catalog:
         with closing(self.database()) as db, db:
             db.execute("BEGIN IMMEDIATE")
             prefs = dict(db.execute("SELECT name,value FROM preferences"))
-            if not force and (prefs.get("automatic", "on") == "off" or now - int(prefs.get("attempt", "0")) < 86400):
-                return
+            if not force:
+                if prefs.get("automatic") == "off":
+                    return 3600  # Only re-read the local preference while disabled.
+                if "attempt" in prefs:
+                    elapsed = now - int(prefs["attempt"])
+                    if 0 <= elapsed < WEEK:
+                        return WEEK - elapsed
             db.execute("INSERT OR REPLACE INTO preferences VALUES ('attempt',?)", (str(now),))
         for channel, endpoint, _ in self.sources():
             try:
@@ -132,19 +139,20 @@ class Catalog:
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 with closing(self.database()) as db, db:
                     db.execute("INSERT INTO releases VALUES (?,NULL,NULL,1) ON CONFLICT(channel) DO UPDATE SET failed=1", (channel,))
+        return max(1, now + WEEK - int(time.time()))
 
     def background(self):
         def run():
             while True:
                 try:
-                    self.refresh(False)
-                except (OSError, sqlite3.Error):
-                    pass
-                time.sleep(86400)
+                    delay = self.refresh(False)
+                except (OSError, sqlite3.Error, ValueError):
+                    delay = 3600
+                time.sleep(delay)
         threading.Thread(target=run, name="catalog-releases", daemon=True).start()
 
     def check_plugin_updates(self, refresh: bool = True, channel: str = "", automatic: bool | None = None) -> dict:
-        """Check published versions. Set channel to the actual installation source, or leave it unknown."""
+        """Проверить обновления плагина сейчас. automatic включает или отключает еженедельную проверку. При отключении запросов в сеть нет."""
         channels = {key: url for key, _, url in self.sources()}
         if channel and channel not in (*channels, "unknown"):
             raise ValueError("Выберите канал из списка: " + ", ".join(channels))
@@ -153,7 +161,7 @@ class Catalog:
                 db.execute("INSERT OR REPLACE INTO preferences VALUES ('channel',?)", (channel,))
             if automatic is not None:
                 db.execute("INSERT OR REPLACE INTO preferences VALUES ('automatic',?)", ("on" if automatic else "off",))
-        if refresh:
+        if refresh and automatic is not False:
             self.refresh(True)
         with closing(self.database()) as db:
             prefs = dict(db.execute("SELECT name,value FROM preferences"))
@@ -166,9 +174,12 @@ class Catalog:
             result.append({"channel": key, "component": "skill" if key == "clawhub-skills" else "plugin",
                            "version": latest, "url": page, "failed": bool(failed),
                            "last_success": datetime.fromtimestamp(checked, UTC).isoformat() if checked else None})
-        candidate, _, failed = rows.get(source, (None, None, False))
+        # Standalone ZIPs have no installation metadata. Compare with the
+        # stable release without claiming to know where the ZIP came from.
+        compared = "github" if source == "unknown" else source
+        candidate, _, failed = rows.get(compared, (None, None, False))
         available = (stable(candidate) > stable(current)) if not failed and source != "clawhub-skills" and stable(candidate) and stable(current) else None
-        return {"installed": current, "installed_from": source, "update_available": available,
+        return {"installed": current, "installed_from": source, "compared_with": compared, "update_available": available,
                 "automatic": prefs.get("automatic", "on") == "on", "channels": result, "guide": self.guide}
 
     def notice(self):
@@ -176,7 +187,7 @@ class Catalog:
             status = self.check_plugin_updates(refresh=False)
             if not status["automatic"] or not status["update_available"]:
                 return None
-            row = next(r for r in status["channels"] if r["channel"] == status["installed_from"])
+            row = next(r for r in status["channels"] if r["channel"] == status["compared_with"])
             marker = row["channel"] + "/" + row["version"]
             with closing(self.database()) as db, db:
                 db.execute("BEGIN IMMEDIATE")
@@ -184,7 +195,7 @@ class Catalog:
                     return None
                 db.execute("INSERT OR REPLACE INTO preferences VALUES ('notified',?)",(marker,))
             return row
-        except (OSError,sqlite3.Error,RuntimeError):
+        except (OSError, sqlite3.Error, RuntimeError, ValueError, KeyError):
             return None
 
     def notice_fields(self):

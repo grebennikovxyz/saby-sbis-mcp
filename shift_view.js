@@ -1,10 +1,12 @@
-// Select a shift by its rendered identifiers. Only the number cell may open a card.
+// Only the number or the dedicated OFD date cell may open a card.
 async (query) => {
+    const onPage = () => location.origin + location.pathname.replace(/\/+$/, "") === query.url;
+    if (!onPage()) return {};
     const clean = s => s.replace(/\s+/g, " ").trim();
     const visible = el => el.checkVisibility({visibilityProperty: true, opacityProperty: true}) &&
         !el.closest('[aria-hidden="true"], [hidden], [inert]');
     const text = el => clean(el.innerText || "");
-    const cards = "dialog, [role=dialog], .controls-Popup, .controls-SlidingPanel";
+    const cards = "dialog, [role=dialog], .controls-Popup, .controls-SlidingPanel, .OFDShift-Dialog__container";
     const controls = 'a, button, [role=button], input, select, textarea, [contenteditable=true], [role=menuitem]';
     const number = el => {
         const match = text(el).match(/^(?:(?:кассовая )?смена\s*(?:№|#)?|№)\s*(\d{1,16})$/i);
@@ -44,7 +46,20 @@ async (query) => {
     }
 
     const paint = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => done())));
+    const safe = cell => onPage() && !cell.closest(controls) && !cell.querySelector(controls) &&
+        !Array.from(document.querySelectorAll(cards)).some(visible);
     async function select() {
+        // The current OFD grid renders rows with display:contents and omits
+        // register, company and number. A date is only a candidate for inspection.
+        const dates = Array.from(document.querySelectorAll(query.dateCell)).filter(visible);
+        if (dates.length) {
+            if (!query.date.startsWith("20")) return {};
+            const matches = dates.filter(el => text(el) === query.shortDay);
+            if (matches.length > 1) return {ambiguousDate: true};
+            if (matches.length !== 1 || !safe(matches[0])) return {};
+            matches[0].click();
+            return {ofd: true};
+        }
         const scroll = scrollParent();
         const seen = new Map();
         if (scroll) scroll.scrollTop = 0;
@@ -70,20 +85,61 @@ async (query) => {
         const found = matchingRows();
         if (found.length !== 1 || found[0].id !== id || found[0].key !== position.key) return {};
         const cell = found[0].cell;
-        if (cell.closest(controls) || cell.querySelector(controls) || Array.from(document.querySelectorAll(cards)).some(visible)) return {};
+        if (!safe(cell)) return {};
         cell.click();
         return {opened: id};
     }
 
-    const dialogs = Array.from(document.querySelectorAll(cards)).filter(visible);
-    if (!query.card) {
-        if (dialogs.length) return {};
-        return select();
+    function ofdCard(root) {
+        const one = selector => {
+            const found = Array.from(root.querySelectorAll(selector)).filter(visible);
+            return found.length === 1 ? found[0] : null;
+        };
+        const company = one(".OFDShift-Dialog__headerCompanyLink");
+        const divider = one(".OFDShift-Dialog__kkmCompanySplitter");
+        const register = divider?.previousElementSibling;
+        const label = one(".OFDShift-Dialog-mainTab__number");
+        const body = one(".rtl_RetailShiftCard");
+        if (!company || !register || !visible(register) || !label || !body) return null;
+        const id = number(label);
+        const heading = text(label.parentElement).match(/(?:^|\s)Смена (\d{1,2}) ([а-яё]{3})\.?['’](\d{2})(?=\s|№|$)/i);
+        if (!id || !heading || Number(heading[1]) !== Number(query.day.slice(0, 2)) ||
+            heading[2].toLowerCase() !== query.month || heading[3] !== query.shortDay.slice(-2) ||
+            text(company) !== clean(query.organization) || text(register) !== clean(query.register) ||
+            (query.shift_number && query.shift_number !== id)) return {opened: true};
+        const pairs = [];
+        for (const field of nodes(body)) {
+            if (field.childElementCount || field.closest(controls + ",.controls-DecoratorMoney")) continue;
+            const row = field.parentElement?.parentElement?.parentElement;
+            if (!row || !body.contains(row) || row.children.length !== 3 || !row.children[1].contains(field)) continue;
+            const amounts = Array.from(row.children[2].querySelectorAll(".controls-DecoratorMoney")).filter(visible);
+            if (amounts.length === 1) pairs.push([text(field), text(amounts[0])]);
+        }
+        return pairs.length ? {opened: id, card: {pairs, state: null}} : null;
     }
 
-    const panels = dialogs.filter(el => !dialogs.some(other => el !== other && el.contains(other)));
-    if (panels.length !== 1 || identify(panels[0])?.id !== query.card) return null;
-    const fields = nodes(panels[0]).filter(el => !el.closest(controls));
+    const selection = await select();
+    if (!selection.opened && !selection.ofd) return selection;
+    let panel;
+    for (let attempt = 0; attempt < 100 && onPage(); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 150));
+        if (!onPage()) return {};
+        if (selection.ofd) {
+            const roots = Array.from(document.querySelectorAll(".OFDShift-Dialog__container")).filter(visible);
+            if (roots.length > 1) return {};
+            const result = roots.length && ofdCard(roots[0]);
+            if (result) return result;
+            continue;
+        }
+        const dialogs = Array.from(document.querySelectorAll(cards)).filter(visible);
+        const panels = dialogs.filter(el => !dialogs.some(other => el !== other && el.contains(other)));
+        if (panels.length === 1 && /смена\s*(?:№|#)?\s*\d+/i.test(text(panels[0]))) {
+            panel = panels[0];
+            break;
+        }
+    }
+    if (!panel || identify(panel)?.id !== selection.opened) return {opened: true};
+    const fields = nodes(panel).filter(el => !el.closest(controls));
     const pairs = [];
     let state = null;
     for (const field of fields) {
@@ -98,5 +154,5 @@ async (query) => {
             pairs.push([value.slice(0, at), value.slice(at + 2)]);
         }
     }
-    return {pairs, state};
+    return {...selection, card: {pairs, state}};
 }

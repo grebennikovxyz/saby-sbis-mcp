@@ -18,10 +18,13 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAn
 
 from client import SabyClient, SabyError
 import ledger
+import attention
+from ego_browser import interactive_browser
 import ofd
 import documents
 import business
 import statement
+import stock
 import business_reports
 import document_files
 import regulator
@@ -108,6 +111,15 @@ DATE_ISO = {"type": "string", "format": "date"}
 ORG_FILTER = {"inn": INN, "kpp": {"type": "string", "pattern": "^[0-9]{9}$"},
               "page": PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 200}}
 EVENT_SCHEMA = schema({**ORG_FILTER, "date_from": DATE_ISO, "date_to": DATE_ISO}, ["date_from", "date_to"])
+REGISTRY_SCHEMA = schema({**EVENT_SCHEMA["properties"], "party_inn": INN}, ["date_from", "date_to"])
+SEARCH_TEXT = {"type": "string", "pattern": r"\S", "maxLength": 240}
+BRIEF_LIMIT = {"type": "integer", "minimum": 1, "maximum": 50}
+INBOX_SEARCH = {
+    **schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_ISO, "date_to": DATE_ISO,
+              "party_inn": INN, "party_name": SEARCH_TEXT, "number": SEARCH_TEXT, "limit": BRIEF_LIMIT},
+             ["inn", "date_from", "date_to"]),
+    "anyOf": [{"required": [key]} for key in ("party_inn", "party_name", "number")],
+}
 REPORT_CURSOR = schema({"event_id": UUID_S, "document_id": UUID_S, "event_at": {"type": "string", "maxLength": 19}},
                        ["event_id", "document_id", "event_at"])
 REPORT_SCHEMA = schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_ISO, "date_to": DATE_ISO,
@@ -116,9 +128,21 @@ REPORT_SCHEMA = schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "date_from": DATE_
 EXPORT_PAGE = {"offset":PAGE, "limit":{"type":"integer","minimum":1,"maximum":500}}
 NOTICE_ID = {"inn": INN, "kpp": ORG_FILTER["kpp"], "document_id": UUID_S}
 OFFICE_TOOLS = {
+    "list_stock_companies": ("Компании Saby Retail и их числовые коды для получения остатков.",
+        schema({"page": PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 100}})),
+    "list_stock_warehouses": ("Склады компании в Saby Retail. Принимает числовой код из list_stock_companies.",
+        schema({"company_id": ID, "page": PAGE, "page_size": {"type": "integer", "minimum": 1, "maximum": 100}}, ["company_id"])),
+    "get_live_stock_balances": ("Текущие остатки по одному складу Retail. Берите warehouse_id из list_stock_warehouses. Укажите item_ids из поля id товаров list_catalog или price_list_id из list_price_lists.",
+        {**schema({**EXPORT_PAGE, "company_id": ID, "warehouse_id": ID, "price_list_id": ID,
+                   "item_ids": {"type": "array", "items": ID, "minItems": 1, "maxItems": 100, "uniqueItems": True}},
+                  ["company_id", "warehouse_id"]),
+         "oneOf": [{"required": ["item_ids"]}, {"required": ["price_list_id"]}]}),
+    "get_attention_summary": ("Что требует внимания по ИНН своей организации. Сроки и неясные статусы в календаре, требования ФНС и письма госорганов за последние days дней (по умолчанию 30). limit на раздел. Всегда проверяйте status обоих источников.",
+        schema({"inn": INN, "kpp": ORG_FILTER["kpp"], "days": {"type": "integer", "minimum": 1, "maximum": 90},
+                "limit": BRIEF_LIMIT}, ["inn"])),
     "search_counterparty": ("Поиск в Эльбе, затем при пустом результате в DaData. Только название или ИНН и КПП.",
                             parties.LOOKUP_SCHEMA),
-    "get_accounting_shift_payments": ("Разбивка оплат смены по карточке Бухгалтерии через Playwright. Только чтение.",
+    "get_accounting_shift_payments": ("Разбивка оплат смены по карточке Бухгалтерии в Playwright или ego lite. Только чтение.",
                                       shift_view.SHIFT_SCHEMA),
     "get_regulator_notice": ("Карточка входящего требования или письма по ИНН и UUID. Состояние, срок ответа, события и список вложений.",
                              schema(NOTICE_ID, ["inn", "document_id"])),
@@ -153,12 +177,15 @@ OFFICE_TOOLS = {
     "list_employees": ("Справочник сотрудников выбранной организации, ФИО, должность и подразделение.", schema(ORG_FILTER, ["inn"])),
     "list_departments": ("Подразделения выбранной организации и их родительские разделы.", schema(ORG_FILTER, ["inn"])),
     "list_organizations": ("Свои организации и ИП в приложении Saby, реквизиты и признак подключения к ЭДО.", schema(ORG_FILTER)),
-    "list_incoming_documents": ("Реестр входящих ЭДО по дате получения, организации и странице.", EVENT_SCHEMA),
-    "list_sent_documents": ("Отправленные документы ЭДО, получатель, дата события и статус.", EVENT_SCHEMA),
-    "list_counterparty_responses": ("Реестр ответов контрагентов по документам ЭДО, дата события и статус.", EVENT_SCHEMA),
-    "get_bank_balances": ("Остатки по счетам всех банков в таблице Бухгалтерии Saby и статус обмена. Нужен отдельный браузерный вход.", schema({})),
-    "get_report_calendar": ("Формы, статус, начало и крайний срок сдачи по таблице Сдано | не сдано. organization — название строки организации.",
-                            schema({"organization": S})),
+    "search_incoming_documents": ("Найти входящие ЭДО по дате получения и точному номеру, ИНН или части названия отправителя. inn относится к своей организации. Сам читает до 10 страниц. При complete=false уточните поиск.", INBOX_SEARCH),
+    "list_incoming_documents": ("Реестр входящих ЭДО по дате получения. party_inn фильтрует отправителя.", REGISTRY_SCHEMA),
+    "list_sent_documents": ("Отправленные ЭДО, дата события и статус. party_inn фильтрует получателя.", REGISTRY_SCHEMA),
+    "list_counterparty_responses": ("Ответы контрагентов по ЭДО. party_inn фильтрует контрагента.", REGISTRY_SCHEMA),
+    "get_bank_balances": ("Остатки по счетам всех банков в Бухгалтерии Saby и статус обмена. Использует выбранный браузер.", schema({})),
+    "get_bank_statement_totals": ("Итоги дня из раздела «Банк / Выписки» с фильтрами выбранного браузера, без запроса в банк. Без as_of — последняя загруженная дата. Разбивка только по раскрытым счетам, не складывайте её с итогом.",
+        schema({"as_of": {**DATE_ISO, "pattern": "^20[0-9]{2}-[0-9]{2}-[0-9]{2}$"}})),
+    "get_report_calendar": ("Календарь по точному названию организации. attention_only оставляет открытые, просроченные и требующие проверки формы.",
+                            schema({"organization": S, "attention_only": BOOL})),
     "get_notifications": ("Уведомления текущего локального профиля после номера after. Возвращает курсор и результат последних проверок.",
                           schema({"after": PAGE, "limit": {"type": "integer", "minimum": 1, "maximum": 200}})),
 }
@@ -216,10 +243,14 @@ async def invoke(name: str, args: dict, client: SabyClient):
         return backup.status()
     if name in OFFICE_TOOLS:
         Draft202012Validator(OFFICE_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
+        if name in ("list_stock_companies", "list_stock_warehouses"):
+            return await stock.directory(client, args)
+        if name == "get_live_stock_balances":
+            return await stock.balances(client, args)
         if name == "search_counterparty":
             return await parties.search(args, client.http)
         if name == "get_accounting_shift_payments":
-            return await shift_view.read_shift(args)
+            return await shift_view.read_shift(args, browser=interactive_browser())
         if name in ("list_stock_documents","list_leave_documents"):
             return await documents.list_documents(client, {**args,"document_type":args.get("document_type","Отпуск")})
         if name in ("get_stock_balances","get_staff_leave","find_crm_leads"):
@@ -251,16 +282,23 @@ async def invoke(name: str, args: dict, client: SabyClient):
             return await business.hr_directory(client, args, employees=name == "list_employees")
         if name == "list_incoming_documents":
             return await documents.list_incoming(client, args)
+        if name == "search_incoming_documents":
+            return await documents.search_incoming(client, args)
         if name == "list_organizations":
             return await documents.list_organizations(client, args)
         if name == "list_sent_documents":
             return await documents.event_registry(client, args, "Отправленные")
         if name == "list_counterparty_responses":
             return await documents.event_registry(client, args, "Ответы контрагента")
+        if name == "get_attention_summary":
+            return await attention.summary(client, args)
         if name == "get_report_calendar":
-            return await account_views.report_calendar(args.get("organization"))
+            return await account_views.report_calendar(args.get("organization"), browser=interactive_browser(),
+                                                        attention_only=args.get("attention_only", False))
         if name == "get_bank_balances":
-            return await account_views.bank_balances()
+            return await account_views.bank_balances(browser=interactive_browser())
+        if name == "get_bank_statement_totals":
+            return await account_views.statement_totals(args.get("as_of"), browser=interactive_browser())
         return monitor.notification_feed(**args)
     if name in DOC_TOOLS:
         Draft202012Validator(DOC_TOOLS[name][1], format_checker=FormatChecker()).validate(args)
@@ -356,8 +394,8 @@ async def call_tool(ctx, params):
     client = SabyClient()
     try:
         result = await invoke(params.name, params.arguments or {}, client)
-        if params.name == "setup_saby":
-            result.update(catalog.notice_fields())
+        if isinstance(result, dict) and "plugin_update" not in result:
+            result.update(await asyncio.to_thread(catalog.notice_fields))
         if isinstance(result, CallToolResult):
             return result
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(result, ensure_ascii=False, default=str))])

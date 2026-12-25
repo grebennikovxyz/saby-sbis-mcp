@@ -83,7 +83,8 @@ class OfficeTests(unittest.IsolatedAsyncioTestCase):
     async def test_inbox_checkpoint_replay_and_tenant_filter(self):
         def page(doc, more):
             return {"items": [{"document_id": doc, "organization":{"ИНН":self.inn}, "title":"Акт",
-                               "received_at":"01.12.2026", "type": "Акт"}], "has_more": more}
+                               "received_at":"01.12.2026", "type": "Акт"}], "has_more": more,
+                    "next_cursor": {"position": 1} if more else None}
         first, last = page("a", True), page("b", False)
         with patch.object(monitor, "list_incoming", AsyncMock(side_effect=[first, SabyError("offline")])), self.assertRaises(SabyError):
             await monitor.collect_incoming(self.db, None, self.inn, self.org, self.now)

@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from hashlib import sha256
+import json
 from typing import Any
 
 import document_index
@@ -68,6 +70,46 @@ def page_rows(result, key):
     return rows, more == "Да"
 
 
+def fingerprint(data):
+    return sha256(
+        json.dumps(data, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+async def page_results(fetch, args, *, cursor=False):
+    if cursor:
+        args = {"cursor": None, **args}
+    continuations = set()
+    while True:
+        result = await fetch(args)
+        if not result["has_more"]:
+            yield result
+            return
+        key = "next_cursor" if cursor else "next_page"
+        if (not cursor and not result["items"]) or result.get(key) is None:
+            raise SabyError("Источник не вернул продолжение списка.")
+        token = fingerprint(result[key])
+        if token in continuations:
+            raise SabyError("Источник повторил указатель следующей страницы.")
+        continuations.add(token)
+        yield result
+        args = {**args, "cursor" if cursor else "page": result[key]}
+
+
+async def pages(fetch, args, *, cursor=False):
+    # Unbounded exports and monitors must also stop on repeated content.
+    # Bounded filtered searches can legitimately see the same few matches.
+    seen = set()
+    async for result in page_results(fetch, args, cursor=cursor):
+        rows = result["items"]
+        if rows:
+            key = fingerprint(rows)
+            if key in seen:
+                raise SabyError("Источник повторил страницу.")
+            seen.add(key)
+        yield rows
+
+
 async def list_organizations(client: SabyClient, args: dict) -> dict:
     result = await rpc(client, "СБИС.СписокНашихОрганизаций", {"Фильтр": organization_filter(args)})
     rows, more = page_rows(result, "НашаОрганизация")
@@ -97,6 +139,16 @@ async def event_registry(client: SabyClient, args: dict, registry: str) -> dict:
         "Ответы контрагента": ("event_at", "counterparty"),
     }[registry]
     filt = {**registry_filter(args), "ТипРеестра": registry}
+    if "cursor" in args:
+        # Only internal walkers use opaque Saby positions. Public page numbers
+        # keep their previous meaning and never carry server-supplied objects.
+        filt["Навигация"].pop("Страница")
+        if args["cursor"] is not None:
+            filt["Навигация"]["Позиция"] = args["cursor"]
+    if inn := args.get("party_inn"):
+        filt["Контрагент"] = {"СвЮЛ" if len(inn) == 10 else "СвФЛ": {"ИНН": inn}}
+    if args.get("number"):
+        filt["Маска"] = args["number"].strip()
     result = await rpc(client, "СБИС.СписокДокументовПоСобытиям", {"Фильтр": filt})
     rows, more = page_rows(result, "Реестр")
     items = []
@@ -106,12 +158,53 @@ async def event_registry(client: SabyClient, args: dict, registry: str) -> dict:
             raise SabyError("В реестре отсутствует идентификатор документа.")
         items.append({"document_id": doc["Идентификатор"], time_key: row.get("ДатаВремя"),
                       "title": doc.get("Название"), "number": doc.get("Номер"), "type": doc.get("Тип"),
+                      "amount": doc.get("Сумма"), "document_date": doc.get("Дата"),
                       "status": (row.get("Состояние") or {}).get("Название"), "organization": party_fields(doc.get("НашаОрганизация") or {}),
                       party_key: party_fields(doc.get("Контрагент") or {})})
     page = {"source": f"Saby ЭДО / {registry}", "items": items, "has_more": more,
             "next_page": args.get("page", 0) + 1 if more else None}
+    if "cursor" in args and more:
+        position = result["Навигация"].get("СледующаяПозиция")
+        if not isinstance(position, dict) or not position:
+            raise SabyError("Saby не вернул позицию следующей страницы ЭДО.")
+        page["next_cursor"] = position
     direction = {"Входящие": "Входящий", "Отправленные": "Исходящий"}.get(registry)
+    if args.get("party_inn"):
+        page["items"] = [item for item in items if item[party_key].get("ИНН") == args["party_inn"]]
     return checked_page(page, [row["Документ"] for row in rows], args, client, scope, direction=direction)
+
+
+async def search_incoming(client: SabyClient, args: dict) -> dict:
+    """Filter on Saby first. Its number mask also matches free-form notes."""
+    limit = args.get("limit", 20)
+    number = args.get("number", "").strip().casefold()
+    name = " ".join(args.get("party_name", "").casefold().split())
+    matches = {}
+    count = 0
+    complete = True
+    warning = None
+    async for page in page_results(lambda a: list_incoming(client, a), {**args, "page_size": 100}, cursor=True):
+        count += 1
+        warning = warning or page.get("index_warning")
+        for item in page["items"]:
+            sender = item["sender"]
+            if number and number != str(item["number"] or "").strip().casefold():
+                continue
+            if name:
+                names = [sender.get("Название"), sender.get("НазваниеПолное"),
+                         " ".join(sender.get(k, "") for k in ("Фамилия", "Имя", "Отчество"))]
+                if not any(name in " ".join(n.casefold().split()) for n in names if isinstance(n, str)):
+                    continue
+            matches.setdefault(item["document_id"], item)
+            if len(matches) > limit:
+                break
+        if len(matches) > limit or (count >= 10 and page["has_more"]):
+            complete = False
+            break
+    return {"source": "Saby ЭДО / Входящие", "items": list(matches.values())[:limit],
+            **({"index_warning": warning} if warning else {}),
+            "pages_read": count, "complete": complete,
+            "coverage": "Проверен период получения." if complete else "Показана часть документов. Сузьте период или укажите ИНН отправителя."}
 
 
 async def read_document(client: SabyClient, args: dict) -> Any:
@@ -149,6 +242,8 @@ def same_organization(doc, args):
     org = party_fields(doc.get("НашаОрганизация") or {})
     if not org.get("ИНН"):
         raise SabyError("Saby не указал ИНН владельца документа.")
+    if org["ИНН"] == args["inn"] and args.get("kpp") and not org.get("КПП"):
+        raise SabyError("Saby не подтвердил КПП владельца документа.")
     return org["ИНН"] == args["inn"] and (not args.get("kpp") or org.get("КПП") == args["kpp"])
 
 
